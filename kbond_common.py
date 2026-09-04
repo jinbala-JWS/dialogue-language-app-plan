@@ -69,6 +69,45 @@ def get_text_length_fast(hwnd: int) -> int:
     return _user32.SendMessageW(hwnd, _WM_GETTEXTLENGTH, 0, None)
 
 
+# ── "이미 그 입력창에 커서/포커스가 가 있으면 클릭 생략" (2026-09-04) ──────────
+# 사용자 아이디어: 방을 미리 띄워놓고 커서가 이미 입력창에 있는 상태라면, 굳이
+# 마우스로 클릭하지 않고 바로 타이핑만 하면 그만큼 빨라짐. 다만 실제로 포커스가
+# 그 입력창에 있는지 확인하지 않고 무조건 생략하면 엉뚱한 창에 타이핑할 위험이
+# 있으므로, GetGUIThreadInfo로 "현재 포커스를 가진 컨트롤"을 확인한 뒤에만 생략함.
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
+_user32.GetForegroundWindow.restype = wintypes.HWND
+_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_user32.GetGUIThreadInfo.restype = wintypes.BOOL
+_user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(_GUITHREADINFO)]
+
+
+def get_focused_hwnd():
+    """지금 이 순간 키보드 포커스를 가진 컨트롤의 hwnd(없으면 None)."""
+    fg = _user32.GetForegroundWindow()
+    if not fg:
+        return None
+    tid = _user32.GetWindowThreadProcessId(fg, None)
+    info = _GUITHREADINFO()
+    info.cbSize = ctypes.sizeof(_GUITHREADINFO)
+    if not _user32.GetGUIThreadInfo(tid, ctypes.byref(info)):
+        return None
+    return int(info.hwndFocus) if info.hwndFocus else None
+
+
 def get_text_fast(hwnd: int) -> str:
     length = get_text_length_fast(hwnd)
     if length <= 0:
@@ -167,12 +206,18 @@ def send_reaction(bond: str, quote: str, room_title: str = SOLO_ROOM_TITLE, log=
         box = find_compose_box(room)
     t1 = time.perf_counter()
 
-    box.click_input()
+    already_focused = get_focused_hwnd() == box.handle
+    if already_focused:
+        pass  # 이미 그 입력창에 커서가 있음 — 클릭 생략(사용자 제안, 2026-09-04)
+    else:
+        box.click_input()
     t2 = time.perf_counter()
     box.type_keys(text + "{ENTER}", with_spaces=True, pause=0.01)
     t3 = time.perf_counter()
 
-    log("전송 완료(추정) — 창탐색=%dms 클릭=%dms 타이핑=%dms (합계=%dms)" % (
-        (t1 - t0) * 1000, (t2 - t1) * 1000, (t3 - t2) * 1000, (t3 - t0) * 1000
+    log("전송 완료(추정) — 창탐색=%dms 클릭=%s%dms 타이핑=%dms (합계=%dms)" % (
+        (t1 - t0) * 1000,
+        "생략(이미포커스) " if already_focused else "",
+        (t2 - t1) * 1000, (t3 - t2) * 1000, (t3 - t0) * 1000
     ))
     return text
