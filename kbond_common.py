@@ -48,11 +48,10 @@ BOND_ALT = "|".join(BOND_ALIASES)
 MSG_QUOTE_RE = re.compile(
     r"(?:^|\s)(?P<bond>\d{2}-\d{1,2}|%s)\s+"
     r"(?P<quote>\d{2,3}(?:\s+\d{2,3}\s*세트)?)"
-    r"\s*(?P<dir>[+\-]|사자|팔자)(?!\d)"
-    r"(?:\s+(?P<qty>\d{1,4})(?![\d.\-])\s*억?)?" % BOND_ALT
+    r"\s*(?P<dir>[+\-]|사자|팔자)(?!\d)" % BOND_ALT
 )
-# qty(수량, 억 단위, 선택): "625- 20억", "895- 40", "165- 30 동" 등. 2026-12-14 추가(1:N 전달기용).
-# 기존 그룹(bond/quote/dir)은 그대로라 parse_quote_message() 결과는 바뀌지 않음.
+# (1:N 전달기는 세트/교체/거래/회사채까지 다루는 자체 분류기를 씀 — wip/kbond-forwarder 참고.
+#  이 정규식은 리액션 봇(kbond_watcher.py) 전용으로 그대로 유지.)
 # (?!\d): "24-09 24-10 24-11 사자"처럼 종목코드가 연달아 나오는 메시지에서 코드 안의
 # "-"를 매도 방향으로 잘못 해석하는 오탐을 막기 위함(2026-09-04 실데이터로 발견/수정).
 
@@ -150,18 +149,6 @@ def parse_quote_message(msg: str):
     if not m:
         return None
     return m.group("bond"), m.group("quote"), m.group("dir")
-
-
-def parse_quote_full(msg: str):
-    """parse_quote_message의 확장판 — 수량까지 dict로 반환. 방향은 '+'/'-'로 정규화.
-    {"bond", "quote", "sign", "qty"(없으면 None)} 또는 None."""
-    m = MSG_QUOTE_RE.search(msg)
-    if not m:
-        return None
-    d = m.group("dir")
-    sign = "+" if d in ("+", "사자") else "-"
-    quote = re.sub(r"\s+", " ", m.group("quote")).replace(" 세트", "세트")
-    return {"bond": m.group("bond"), "quote": quote, "sign": sign, "qty": m.group("qty")}
 
 
 def strip_signature(msg: str) -> str:
