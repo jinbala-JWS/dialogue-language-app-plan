@@ -15,6 +15,7 @@ try:
     from pywinauto import Desktop
     from pywinauto.findwindows import ElementNotFoundError
     from pywinauto.timings import Timings
+    from pywinauto.timings import TimeoutError as _PwaTimeoutError  # 내장 TimeoutError와 다른 클래스
 
     Timings.fast()  # 2026-09-04: 기본 대기시간을 줄여 전송 지연 최소화(사용자 체감 2초 -> 단축 목적)
 except ImportError:
@@ -47,8 +48,11 @@ BOND_ALT = "|".join(BOND_ALIASES)
 MSG_QUOTE_RE = re.compile(
     r"(?:^|\s)(?P<bond>\d{2}-\d{1,2}|%s)\s+"
     r"(?P<quote>\d{2,3}(?:\s+\d{2,3}\s*세트)?)"
-    r"\s*(?P<dir>[+\-]|사자|팔자)(?!\d)" % BOND_ALT
+    r"\s*(?P<dir>[+\-]|사자|팔자)(?!\d)"
+    r"(?:\s+(?P<qty>\d{1,4})(?![\d.\-])\s*억?)?" % BOND_ALT
 )
+# qty(수량, 억 단위, 선택): "625- 20억", "895- 40", "165- 30 동" 등. 2026-12-14 추가(1:N 전달기용).
+# 기존 그룹(bond/quote/dir)은 그대로라 parse_quote_message() 결과는 바뀌지 않음.
 # (?!\d): "24-09 24-10 24-11 사자"처럼 종목코드가 연달아 나오는 메시지에서 코드 안의
 # "-"를 매도 방향으로 잘못 해석하는 오탐을 막기 위함(2026-09-04 실데이터로 발견/수정).
 
@@ -148,8 +152,52 @@ def parse_quote_message(msg: str):
     return m.group("bond"), m.group("quote"), m.group("dir")
 
 
+def parse_quote_full(msg: str):
+    """parse_quote_message의 확장판 — 수량까지 dict로 반환. 방향은 '+'/'-'로 정규화.
+    {"bond", "quote", "sign", "qty"(없으면 None)} 또는 None."""
+    m = MSG_QUOTE_RE.search(msg)
+    if not m:
+        return None
+    d = m.group("dir")
+    sign = "+" if d in ("+", "사자") else "-"
+    quote = re.sub(r"\s+", " ", m.group("quote")).replace(" 세트", "세트")
+    return {"bond": m.group("bond"), "quote": quote, "sign": sign, "qty": m.group("qty")}
+
+
 def strip_signature(msg: str) -> str:
     return SIGNATURE_TAIL_RE.sub("", msg)
+
+
+def get_new_suffix(old_text: str, new_text: str, log=print, marker_len: int = 200) -> str:
+    """old_text 이후에 새로 추가된 부분을 추출(이력 컨트롤은 뒤에 덧붙는 구조)."""
+    if not old_text:
+        return ""
+    if new_text.startswith(old_text):
+        return new_text[len(old_text):]
+    marker = old_text[-marker_len:]
+    idx = new_text.find(marker)
+    if idx != -1:
+        return new_text[idx + len(marker):]
+    log("[경고] 이전 위치를 찾지 못함(이력 컨트롤이 새로고침된 것으로 보임) — 이번 폴링은 건너뜀")
+    return ""
+
+
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.CreateMutexW.restype = wintypes.HANDLE
+_kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+_ERROR_ALREADY_EXISTS = 183
+_instance_mutexes = []  # 프로세스가 살아있는 동안 핸들을 유지해야 뮤텍스가 유지됨
+
+
+def ensure_single_instance(name: str) -> bool:
+    """같은 이름의 프로그램이 이미 실행 중이면 False.
+    2026-12-14: 구버전 watcher가 안 꺼진 채 신버전이 또 실행돼 같은 메시지에 두 번
+    반응한 사고가 실제로 있었음(로그로 확인) — 1:N 전달기에서 이러면 상대방 전원에게
+    중복 전송되므로 원천 차단."""
+    h = _kernel32.CreateMutexW(None, False, "Local\\kbond_%s" % name)
+    already = ctypes.get_last_error() == _ERROR_ALREADY_EXISTS
+    _instance_mutexes.append(h)
+    return not already
 
 
 def find_room_window(title: str):
@@ -158,20 +206,21 @@ def find_room_window(title: str):
         win = Desktop(backend="win32").window(title=title)
         win.wait("exists", timeout=3)
         return win
-    except (ElementNotFoundError, TimeoutError) as e:
+    except (ElementNotFoundError, TimeoutError, _PwaTimeoutError) as e:
         raise RuntimeError("대화방 창을 찾을 수 없습니다: %r (%s)" % (title, e))
 
 
-def find_compose_box(room_window):
+def find_compose_box(room_window, class_name: str = "TRxRichEdit"):
     """대화방 창의 자식 컨트롤 중 입력창(compose box)을 찾음.
 
     2026-09-04 조사 기준: 세로 위치(rectangle.top)가 가장 아래인 TRxRichEdit이
     입력창일 확률이 높음(메시지 이력은 TJvRichEdit, 입력창은 TRxRichEdit).
+    2026-12-14: '1:N 대화' 창(TfrmMultiChat)은 입력창이 TRichEdit임 — class_name으로 지정.
     """
-    candidates = room_window.descendants(class_name="TRxRichEdit")
+    candidates = room_window.descendants(class_name=class_name)
     candidates = [c for c in candidates if c.is_visible()]
     if not candidates:
-        raise RuntimeError("입력창(TRxRichEdit)을 찾지 못했습니다.")
+        raise RuntimeError("입력창(%s)을 찾지 못했습니다." % class_name)
     candidates.sort(key=lambda c: c.rectangle().top)
     return candidates[-1]
 

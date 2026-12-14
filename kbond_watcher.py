@@ -73,6 +73,7 @@ import win32gui
 from kbond_common import (
     SOLO_ROOM_TITLE,
     WATCH_ROOM_TITLE,
+    ensure_single_instance,
     find_compose_box,
     find_history_box,
     find_room_window,
@@ -90,7 +91,10 @@ MAX_KEEP_CHARS = 20000      # 다음 비교를 위해 남겨둘 최근 텍스트
 MARKER_LEN = 200            # 새 텍스트에서 "어디까지 이미 처리했는지" 찾을 때 쓰는 꼬리 마커 길이
 DEDUP_WINDOW_SEC = 5         # 같은 (종목,호가,방향) 반응을 이 시간 내에 중복 전송하지 않음
 
-LOG_PATH = "kbond_watcher.log"
+# 2026-12-14 수정: 예전엔 "kbond_watcher.log"(상대경로)라서, 관리자 PowerShell(시작 폴더가
+# C:\Windows\System32)에서 실행하면 로그가 System32에 쌓였음 — 스크립트 폴더로 고정.
+import os
+LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kbond_watcher.log")
 
 
 def log(msg: str):
@@ -177,6 +181,10 @@ def main():
     print("=== 케이본드 자동 감지+리액션 봇 v0.2 (%s 감지 -> %s 전송) ===" % (
         WATCH_ROOM_TITLE, SOLO_ROOM_TITLE
     ))
+    if not ensure_single_instance("watcher"):
+        print("이미 kbond_watcher.py가 실행 중입니다. 같은 메시지에 두 번 반응하는 걸 막기 위해 종료합니다.")
+        print("(2026-12-14: 구버전이 안 꺼진 채 신버전을 또 띄워서 중복 반응한 사고가 실제로 있었음)")
+        sys.exit(1)
     warn_if_not_admin()
     print("Ctrl+C로 종료. 로그는 %s 에도 남습니다.\n" % LOG_PATH)
 
