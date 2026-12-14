@@ -60,6 +60,11 @@ DEFAULT_TEST_ROOM = "[채권] Test"
 MSB_ALIASES = ["구구통", "구삼통", "통당", "구통", "삼통", "통딱", "국딱"]  # 긴 이름 먼저
 POLL_MS = 300
 DEDUP_SEC = 60
+# 1분에 이보다 많이 보내려 하면 전송을 스스로 OFF (설정 max_sends_per_min으로 조정)
+MAX_SENDS_PER_MIN = 30
+# 2026-12-14 사고: '1:N 대화' 창을 받는 사람으로 추가 → 1:N에 체크된 ~12명에게 5건씩 실제로 나감.
+# 사용자 결정은 "사람별 1:1 창으로 보내기"였으므로 1:N 창은 받는 사람으로 쓸 수 없게 막음.
+BLOCKED_KINDS = {"1:N"}
 MAX_KEEP_CHARS = 20000
 REATTACH_EVERY_SEC = 5
 CHAT_CLASSES = {"TfrmDccChat": "1:1", "TfrmDetach": "방", "TfrmMultiChat": "1:N"}
@@ -136,6 +141,22 @@ def get_text(hwnd):
     return buf.value
 
 
+user32.PostMessageW.restype = wintypes.BOOL
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+_WM_SETTEXT, _WM_KEYDOWN, _WM_KEYUP, _VK_RETURN = 0x000C, 0x0100, 0x0101, 0x0D
+
+
+def set_text(hwnd, text):
+    buf = ctypes.create_unicode_buffer(text)
+    return user32.SendMessageW(hwnd, _WM_SETTEXT, 0, ctypes.cast(buf, ctypes.c_void_p))
+
+
+def post_enter(hwnd):
+    """그 컨트롤의 메시지 큐에 Enter를 직접 넣음(포커스 불필요). 앱 쪽 TranslateMessage가 WM_CHAR도 만들어줌."""
+    user32.PostMessageW(hwnd, _WM_KEYDOWN, _VK_RETURN, 0x001C0001)
+    user32.PostMessageW(hwnd, _WM_KEYUP, _VK_RETURN, 0xC01C0001)
+
+
 def get_focused_hwnd():
     fg = user32.GetForegroundWindow()
     if not fg:
@@ -172,6 +193,10 @@ def find_chat_window(title):
     return next((h for h, t, _ in list_chat_windows() if t == title), None)
 
 
+def find_chat_window_kind(title):
+    return next(((h, k) for h, t, k in list_chat_windows() if t == title), (None, None))
+
+
 def _visible_children(hwnd, classes):
     wg = _win32gui()
     kids = []
@@ -197,20 +222,32 @@ def find_compose_control(hwnd):
 # ════════════════════════════════════════════════════════════════════
 #  국고채 목록(케이본드 종목마스터)
 # ════════════════════════════════════════════════════════════════════
-def load_master_codes(path=MASTER_PATH):
+def msb_label(y, m, d):
+    """통안채 만기 표기 통일: (27, 7, 2) -> '27.7.2통' (사용자 표기, 2026-12-14)"""
+    return "%d.%d.%d통" % (int(y), int(m), int(d))
+
+
+def load_master(path=MASTER_PATH):
+    """종목마스터 -> {"ktb": 만기 안 된 국고채 코드 ['10-7', ...], "msb": 만기 안 된 통안채 ['26.12.15통', ...]}"""
     today = datetime.date.today().isoformat()
-    codes = set()
+    ktb, msb = set(), set()
     try:
         with open(path, encoding="cp949", errors="replace") as f:
             for line in f:
                 r = line.split("|")
-                if len(r) > 3 and r[1].startswith("국고"):
+                if len(r) <= 3 or r[3].strip() < today:
+                    continue
+                if r[1].startswith("국고"):
                     m = re.search(r"\((\d{2}-\d{1,2})\)", r[1])
-                    if m and r[3].strip() >= today:
-                        codes.add(m.group(1))
+                    if m:
+                        ktb.add(m.group(1))
+                elif r[1].startswith("통화안정"):
+                    y, mo, d = r[3].strip().split("-")
+                    msb.add(((int(y), int(mo), int(d)), msb_label(y[2:], mo, d)))
     except OSError:
-        return []
-    return sorted(codes, key=lambda c: tuple(int(x) for x in c.split("-")))
+        return {"ktb": [], "msb": []}
+    return {"ktb": sorted(ktb, key=lambda c: tuple(int(x) for x in c.split("-"))),
+            "msb": [label for _, label in sorted(msb)]}
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -221,7 +258,25 @@ SYSTEM_LINE_RE = re.compile(r"님이 (입장|퇴장)")
 SIG_TAIL_RE = re.compile(r"\s*[\[(][^\[\]()]*[\])]\s*$")
 ANGLE_SIG_RE = re.compile(r"\s*<[^<>]*>\s*$")
 
-BOND_PAT = r"\d{2}-\d{1,2}|" + "|".join(MSB_ALIASES)
+# 통안채 만기 표기("28.3.3통", "27.7.2 통", "28.3.3 통안", "통안 27.7.9")를 "27.7.2통" 하나로 통일한 뒤 종목으로 다룸.
+# "통영에코파워"처럼 "통" 뒤에 한글이 붙는 회사 이름은 제외(2026-12-14 실데이터).
+MSB_MENTION_RE = re.compile(
+    r"(?<![\d.])(?P<y>\d{2})\.(?P<m>\d{1,2})\.(?P<d>\d{1,2})(?![\d.])\s*(?:\([월화수목금토일]\))?\s*통안?(?![가-힣])"
+    r"|통안\s*(?P<y2>\d{2})\.(?P<m2>\d{1,2})\.(?P<d2>\d{1,2})(?![\d.])")
+MSB_LABEL_PAT = r"\d{2}\.\d{1,2}\.\d{1,2}통"
+MSB_LABEL_RE = re.compile(r"(?<![\d.])" + MSB_LABEL_PAT)
+MSB_DIR_RE = re.compile(r"사자|팔자|매도|매수|팔거나|사거나|팝니다|삽니다|교체|[+\-]")
+
+
+def canonicalize_msb(msg):
+    def rep(m):
+        if m.group("y"):
+            return " " + msb_label(m.group("y"), m.group("m"), m.group("d")) + " "
+        return " " + msb_label(m.group("y2"), m.group("m2"), m.group("d2")) + " "
+    return MSB_MENTION_RE.sub(rep, msg)
+
+
+BOND_PAT = MSB_LABEL_PAT + r"|\d{2}-\d{1,2}|" + "|".join(MSB_ALIASES)
 _NB = r"(?<![0-9A-Za-z가-힣\-./])"
 _Q = r"(?P<q1>\d{2,3})(?:(?:\s*/\s*|\s+)(?P<q2>\d{2,3}))?"
 LEG_RE = re.compile(
@@ -279,7 +334,8 @@ def _item(kind, text, key, bonds=(), corp=False, attrs=None):
 
 
 def classify(msg):
-    msg = _collapse(msg)
+    orig = _collapse(msg)  # 원문 그대로 보내는 경우에 씀
+    msg = _collapse(canonicalize_msb(orig))  # 종목 인식용(통안채 만기 표기 통일)
     if not msg:
         return []
     if CONFIRM_MARK in msg:  # 1) 거래
@@ -318,13 +374,19 @@ def classify(msg):
         text = "%s %s원 %s" % (m.group("bond"), m.group("adj"), m.group("dir"))
         return [_item("상대가격", text, ("상대가격", text), [m.group("bond")])]
 
-    if "교체" in msg:  # 5) — 국고채 코드 2개 이상일 때만(회사채 교체는 6)으로)
+    if "교체" in msg:  # 5) — 국고채/통안채 종목 2개 이상일 때만(회사채 교체는 7)로)
         bonds = [m.group("bond") for m in BOND_TOKEN_RE.finditer(msg)]
         if len(set(bonds)) >= 2:
-            return [_item("스프레드교체", msg, ("스프레드교체", msg), bonds)]
+            return [_item("스프레드교체", orig, ("스프레드교체", orig), bonds)]
 
-    if (MSG_DATE_RE.search(msg) or MD_DATE_RE.search(msg)) and CORP_DIR_RE.search(msg):  # 6)
-        return [_item("회사채", msg, ("회사채", msg), corp=True, attrs=corp_attrs(msg))]
+    msb = MSB_LABEL_RE.findall(msg)  # 6) 통안채(만기 표기) — 호가 없이 사자/팔자 등만 있는 것은 원문 그대로
+    if msb:
+        if MSB_DIR_RE.search(msg):
+            return [_item("통안", orig, ("통안", orig), list(dict.fromkeys(msb)))]
+        return []  # "27.12.1통 호가 잇나여?" 같은 질문
+
+    if (MSG_DATE_RE.search(msg) or MD_DATE_RE.search(msg)) and CORP_DIR_RE.search(msg):  # 7)
+        return [_item("회사채", orig, ("회사채", orig), corp=True, attrs=corp_attrs(orig))]
     return []
 
 
@@ -488,6 +550,10 @@ class Settings:
         if "source_room" in self.data:  # v0.3 설정 -> 감시 방 여러 개로
             self.data.pop("source_room")
             self.data["sources"] = [dict(s) for s in DEFAULT_SOURCES]
+        blocked = [r["name"] for r in self.data["recipients"] if r.get("name") == "1:N 대화"]
+        if blocked:
+            self.data["recipients"] = [r for r in self.data["recipients"] if r.get("name") != "1:N 대화"]
+            log("[안전] '1:N 대화'를 받는 사람에서 뺐습니다 — 1:N은 체크된 모든 사람에게 한 번에 나가서 사용 불가")
         for r in self.data["recipients"]:
             r.setdefault("enabled", True)
             r.setdefault("bonds", [])
@@ -606,6 +672,8 @@ class Engine:
         self.stats = {"detected": 0, "sent": 0, "held": 0, "noone": 0}
         self.src = {}  # room -> {"hwnd","prev","plen","last_try","last_err"}
         self._compose_cache = {}
+        self._sent_times = []
+        self._bg_mode = {}
 
     def set_enabled(self, on):
         if on:
@@ -697,11 +765,28 @@ class Engine:
         self._compose_cache[name] = c
         return c
 
+    def _rate_ok(self):
+        now = time.time()
+        self._sent_times = [t for t in self._sent_times if now - t < 60]
+        cap = self.s.data.get("max_sends_per_min", MAX_SENDS_PER_MIN)
+        if len(self._sent_times) >= cap:
+            self.enabled = False
+            self.log("[자동 OFF] 1분 동안 %d건을 넘게 보내려 해서 전송을 껐습니다 — 확인 후 다시 켜주세요" % cap)
+            return False
+        return True
+
     def send(self, name, text):
         if name in self.s.source_rooms:  # 감시하는 방에는 절대 안 보냄
             self.hold(name, text, "감시 대상 방에는 보내지 않음")
             return
+        if not self._rate_ok():
+            self.hold(name, text, "1분당 전송 한도 초과로 자동 OFF")
+            return
         try:
+            _, kind = find_chat_window_kind(name)
+            if kind in BLOCKED_KINDS:
+                self.hold(name, text, "1:N 창은 체크된 모든 사람에게 한 번에 나가서 보내지 않음")
+                return
             c = self._compose_for(name)
             if not c:
                 self.hold(name, text, "창이 열려 있지 않음 — 그 사람과의 1:1 창을 열어두세요")
@@ -709,24 +794,58 @@ class Engine:
             if get_text_length(c) > 0:
                 self.hold(name, text, "입력창에 작성 중인 글이 있음")
                 return
-            from pywinauto.controls.hwndwrapper import HwndWrapper
-            box = HwndWrapper(c)
             t0 = time.perf_counter()
-            if get_focused_hwnd() != c:
-                box.click_input()
-            box.type_keys(_TYPE_KEYS_SPECIAL.sub(r"{\1}", text), with_spaces=True, pause=0.01)
-            ok, typed = wait_for_text(c, text)
-            if not ok:
-                box.type_keys("^a{DEL}")
-                self.hold(name, text, "입력창 내용이 의도와 다름(%r) — 지우고 취소" % typed)
-                return
-            box.type_keys("{ENTER}")
-            self.stats["sent"] += 1
-            self.log("[전송] → %s : %s  (%dms)" % (name, text, (time.perf_counter() - t0) * 1000))
-            if not wait_until_empty(c):
-                self.log("[경고] '%s' 창에서 Enter 후에도 입력창이 비지 않음 — Enter로 전송이 안 되는 창일 수 있음" % name)
+            mode = self._bg_mode.get(name)  # None=아직 모름, True=백그라운드 됨, False=안 됨
+            if self.s.data.get("background_send", True) and mode is not False:
+                if self._send_background(c, text):
+                    if mode is None:
+                        self.log("[방식] '%s': 백그라운드 입력 성공 — 이 창은 키보드·마우스를 안 쓰고 보냅니다" % name)
+                    self._bg_mode[name] = True
+                    self._record_sent(name, text, t0, "백그라운드")
+                    return
+                self._bg_mode[name] = False
+                self.log("[방식] '%s': 백그라운드 입력이 안 됨 — 이 창은 키 입력 방식으로 보냅니다" % name)
+                if get_text_length(c) > 0:  # 백그라운드 시도 흔적 정리
+                    set_text(c, "")
+                    if not wait_until_empty(c, 0.5):
+                        self.hold(name, text, "백그라운드 시도 후 입력창이 안 비워짐 — 그 창 입력칸을 직접 확인해주세요")
+                        return
+            self._send_typing(name, c, text, t0)
         except Exception as e:
             self.hold(name, text, "전송 실패: %s (화면 잠금 중이면 잠금 해제 후 들어오는 호가부터 다시 보냄)" % e)
+
+    def _send_background(self, c, text):
+        """포커스·키보드·마우스를 안 쓰고 창 메시지로 입력+Enter. 입력창이 비면(=전송됨) True.
+        2026-12-14 사용자: "입력창 쓸 때 다른 말 쓰면 안 되는 것 같은데 다른 방법 없나" — 키 입력 방식은
+        전송 순간 포커스를 가져가서 사용자가 다른 창에 치던 글이 섞임. 이 방식은 그런 간섭이 없음.
+        (샌드박스에선 케이본드가 관리자 권한이라 UIPI로 막혀 시험 불가 — 관리자 권한인 전달기에서 자체 확인)"""
+        set_text(c, text)
+        ok, _ = wait_for_text(c, text, timeout=0.5)
+        if not ok:
+            return False
+        post_enter(c)
+        return wait_until_empty(c, timeout=1.0)
+
+    def _send_typing(self, name, c, text, t0):
+        from pywinauto.controls.hwndwrapper import HwndWrapper
+        box = HwndWrapper(c)
+        if get_focused_hwnd() != c:
+            box.click_input()
+        box.type_keys(_TYPE_KEYS_SPECIAL.sub(r"{\1}", text), with_spaces=True, pause=0.01)
+        ok, typed = wait_for_text(c, text)
+        if not ok:
+            box.type_keys("^a{DEL}")
+            self.hold(name, text, "입력창 내용이 의도와 다름(%r) — 지우고 취소" % typed)
+            return
+        box.type_keys("{ENTER}")
+        self._record_sent(name, text, t0, "키입력")
+        if not wait_until_empty(c):
+            self.log("[경고] '%s' 창에서 Enter 후에도 입력창이 비지 않음 — Enter로 전송이 안 되는 창일 수 있음" % name)
+
+    def _record_sent(self, name, text, t0, how):
+        self._sent_times.append(time.time())
+        self.stats["sent"] += 1
+        self.log("[전송·%s] → %s : %s  (%dms)" % (how, name, text, (time.perf_counter() - t0) * 1000))
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -764,7 +883,10 @@ def run_gui(smoke_seconds=None):
     settings.load(log)
     engine = Engine(settings, log, can_send=True)
     root.title("케이본드 호가 전달기 — 감시: " + ", ".join("%s(%s)" % (s["room"], s["take"]) for s in settings.sources))
-    state = {"codes": load_master_codes(), "master_mtime": None, "sel": None, "tick": 0}
+    state = {"master": load_master(), "master_mtime": None, "sel": None, "tick": 0}
+
+    def universe():
+        return MSB_ALIASES + state["master"]["msb"] + state["master"]["ktb"]
     try:
         state["master_mtime"] = os.path.getmtime(MASTER_PATH)
     except OSError:
@@ -829,7 +951,8 @@ def run_gui(smoke_seconds=None):
         names = [r["name"] for r in settings.recipients]
         rlist.delete(0, "end")
         for r in settings.recipients:
-            n = len([b for b in r["bonds"] if b in state["codes"] or b in MSB_ALIASES])
+            uni = set(universe())
+            n = len([b for b in r["bonds"] if b in uni])
             corp = " +회사채(전체)" if r["corp_all"] else (" +회사채 %d조건" % len(r["corp_rules"]) if r["corp_rules"] else "")
             closed = "" if r["name"] in titles else "  (창 닫힘)"
             rlist.insert("end", "%s %s  [%d종목%s]%s" % ("●" if r["enabled"] else "○", r["name"], n, corp, closed))
@@ -884,7 +1007,8 @@ def run_gui(smoke_seconds=None):
             row += (len(codes) + cols - 1) // cols
 
         section("통안 별칭", MSB_ALIASES)
-        section("국고채 — 케이본드 종목마스터, 만기 안 된 %d종목" % len(state["codes"]), state["codes"])
+        section("통안채(만기) — 종목마스터, 만기 안 된 %d종목" % len(state["master"]["msb"]), state["master"]["msb"])
+        section("국고채 — 종목마스터, 만기 안 된 %d종목" % len(state["master"]["ktb"]), state["master"]["ktb"])
 
     def on_select(_=None):
         sel = rlist.curselection()
@@ -897,7 +1021,7 @@ def run_gui(smoke_seconds=None):
     def set_all(on):
         r = selected()
         if r:
-            r["bonds"] = list(MSB_ALIASES + state["codes"]) if on else []
+            r["bonds"] = list(universe()) if on else []
             save_and_refresh()
             rebuild_grid()
 
@@ -945,22 +1069,29 @@ def run_gui(smoke_seconds=None):
     def add_recipient():
         existing = {r["name"] for r in settings.recipients}
         cands = sorted([(kind, t) for _, t, kind in list_chat_windows()
-                        if t not in settings.source_rooms and t not in existing], key=lambda x: (x[0] != "1:1", x[1]))
+                        if t not in settings.source_rooms and t not in existing and kind not in BLOCKED_KINDS],
+                       key=lambda x: (x[0] != "1:1", x[1]))
         if not cands:
             log("[추가] 추가할 수 있는 창이 없음 — 보낼 사람과의 1:1 창을 먼저 열어주세요")
             return
         dlg = tk.Toplevel(root)
         dlg.title("받는 사람 추가 — 지금 열려 있는 케이본드 창")
         dlg.geometry("360x420")
-        tk.Label(dlg, text="보낼 대상을 고르세요(여러 개 선택 가능)").pack(anchor="w", padx=8, pady=4)
+        tk.Label(dlg, text="보낼 대상을 고르세요(여러 개 선택 가능)\n※ 1:N 창은 여러 명에게 한 번에 나가서 목록에서 뺐습니다",
+                 justify="left").pack(anchor="w", padx=8, pady=4)
         lb = tk.Listbox(dlg, selectmode="extended", font=("맑은 고딕", 10))
         lb.pack(fill="both", expand=True, padx=8)
         for kind, t in cands:
             lb.insert("end", "%s   (%s)" % (t, kind))
 
         def ok():
+            from tkinter import messagebox
             for i in lb.curselection():
-                t = cands[i][1]
+                kind, t = cands[i]
+                if kind == "방" and not messagebox.askyesno(
+                        "여러 명이 있는 방", "'%s'는 여러 명이 있는 방입니다.\n여기로 보내면 방에 있는 모든 사람이 봅니다.\n\n"
+                                         "그래도 받는 사람으로 추가할까요?" % t, parent=dlg):
+                    continue
                 settings.recipients.append({"name": t, "enabled": True, "bonds": [], "corp_all": False,
                                             "corp_unrated": False, "corp_rules": []})
                 log("받는 사람 추가: %s — 종목은 전부 해제 상태, 오른쪽에서 체크하세요" % t)
@@ -1004,7 +1135,8 @@ def run_gui(smoke_seconds=None):
 
     btn.config(command=toggle)
     refresh_button()
-    log("시작 — 전송은 OFF로 시작합니다. 종목마스터 국고채 %d종목" % len(state["codes"]))
+    log("시작 — 전송은 OFF로 시작합니다. 종목마스터: 국고채 %d종목, 통안채 %d종목"
+        % (len(state["master"]["ktb"]), len(state["master"]["msb"])))
     if not is_admin():
         log("[경고] 관리자 권한이 아님 — ON이 거부됩니다(감지·로그는 됨)")
 
@@ -1019,11 +1151,13 @@ def run_gui(smoke_seconds=None):
             try:
                 m = os.path.getmtime(MASTER_PATH)
                 if m != state["master_mtime"]:
-                    state["master_mtime"], state["codes"] = m, load_master_codes()
-                    log("종목마스터 갱신 감지 — 국고채 %d종목으로 다시 읽음" % len(state["codes"]))
+                    state["master_mtime"], state["master"] = m, load_master()
+                    log("종목마스터 갱신 감지 — 국고채 %d종목, 통안채 %d종목으로 다시 읽음"
+                        % (len(state["master"]["ktb"]), len(state["master"]["msb"])))
                     rebuild_grid()
             except OSError:
                 pass
+        refresh_button()  # 자동 OFF(1분 한도 초과) 반영
         s = engine.stats
         stats_var.set("인식 %d · 전송 %d · 보류 %d · 받을 사람 없음 %d" % (s["detected"], s["sent"], s["held"], s["noone"]))
         root.after(POLL_MS, tick)
@@ -1065,6 +1199,13 @@ SELFTEST_CASES = [
      ["28.2.10(목) 신한카드2162 (민4.023 끝.23 AA+) 언더 2 팔거나 교체 가능"]),
     ("27.4.23(금) 하나카드259-3 (민3.94 / .57 AA0) +2원(3.899)-", ["27.4.23(금) 하나카드259-3 (민3.94 / .57 AA0) +2원(3.899)-"]),
     ("28 05 12 우리카드(민 4.076, 평일 0.5)...민-1팔자", ["28 05 12 우리카드(민 4.076, 평일 0.5)...민-1팔자"]),
+    # 통안채 만기 표기(2026-12-14 블커본드·막무가내 실데이터)
+    ("28.3.3통 팔자", ["28.3.3통 팔자"]), ("28.3.3 통안 68+ 100", ["28.3.3통 68+ 100억"]),
+    ("27.9.3통 +1원 사자", ["27.9.3통 +1원 사자"]),
+    ("통안 27.7.9  민평 사자,  통안 27.9.3  민평 사자", ["통안 27.7.9 민평 사자, 통안 27.9.3 민평 사자"]),
+    ("27.12.1통 +1원 3.616% 팔자", ["27.12.1통 +1원 3.616% 팔자"]), ("27.12.1통 +1원 팝니다", ["27.12.1통 +1원 팝니다"]),
+    ("27.7.2 통 매수 관심", ["27.7.2 통 매수 관심"]), ("27.12.1통 호가 잇나여?", []), ("27.3월통안 사자", []),
+    ("28.10.30(월) 통영에코파워6-2 팔자(민4.446/끝.10/A+)", ["28.10.30(월) 통영에코파워6-2 팔자(민4.446/끝.10/A+)"]),
     ("국주 24-09 24-10 24-11 사자", []), ("잔존만기 1년 저쿠폰 사자", []), ("25-3 40억 팔자", []),
     ("26-8 매도 있으실까요?", []), ("3년 카드캐 사자", []), ("신종사자 (aa-이상 ,50억 이상)", []),
     (".  3선 715/795/105 이론가 103.14 저평1틱  10선 320/355 이론가 105.29", []),
@@ -1150,7 +1291,43 @@ def run_selftest():
     if not (slow_ok and not wrong_ok and fail_fast):
         bad += 1
         print("FAIL wait_for_text", slow_ok, wrong_ok, fail_fast)
-    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text, failures: %d"
+    # 통안채 종목 인식/라우팅
+    msb_items = classify("통안 27.7.9 민평 사자, 통안 27.9.3 민평 사자")
+    tong = classify("28.10.30(월) 통영에코파워6-2 팔자(민4.446/끝.10/A+)")[0]
+    if not (msb_items[0]["bonds"] == ["27.7.9통", "27.9.3통"] and not msb_items[0]["corp"]
+            and classify("28.3.3 통안 68+ 100")[0]["bonds"] == ["28.3.3통"] and tong["corp"]
+            and recipient_wants(dict(r, bonds=["27.9.3통"]), msb_items[0])
+            and source_takes("국고", msb_items[0])):
+        bad += 1
+        print("FAIL msb routing", msb_items, tong)
+    master = load_master()
+    if master["msb"] and not all(re.fullmatch(MSB_LABEL_PAT, x) for x in master["msb"]):
+        bad += 1
+        print("FAIL master msb labels", master["msb"][:5])
+
+    # 백그라운드 전송: 되는 창 / 글자는 들어가는데 Enter가 안 먹는 창 / 글자 자체가 거부되는 창
+    eng = Engine(Settings(path=os.devnull), lambda m: None, can_send=False)
+    box = {"t": ""}
+    saved = {k: g[k] for k in ("set_text", "get_text", "get_text_length", "post_enter")}
+    try:
+        g["get_text"] = lambda h: box["t"]
+        g["get_text_length"] = lambda h: len(box["t"])
+        g["set_text"] = lambda h, t: box.__setitem__("t", t)
+        g["post_enter"] = lambda h: box.__setitem__("t", "")
+        bg_ok = eng._send_background(1, "26-3 65+")
+        box["t"] = ""
+        g["post_enter"] = lambda h: box.__setitem__("t", box["t"] + "\r\n")
+        bg_enter_fail = not eng._send_background(1, "26-3 65+")
+        box["t"] = ""
+        g["set_text"] = lambda h, t: None
+        t = time.time()
+        bg_settext_fail = not eng._send_background(1, "26-3 65+") and time.time() - t < 1.0
+    finally:
+        g.update(saved)
+    if not (bg_ok and bg_enter_fail and bg_settext_fail):
+        bad += 1
+        print("FAIL background send", bg_ok, bg_enter_fail, bg_settext_fail)
+    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송, failures: %d"
           % (len(SELFTEST_CASES), len(RULE_CASES), bad))
     return bad == 0
 
