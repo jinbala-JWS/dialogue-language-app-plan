@@ -1,0 +1,1208 @@
+# -*- coding: utf-8 -*-
+"""
+케이본드 호가 전달기 — v0.4 (파일 하나, wip: 실제 전송 경로는 사용자 PC에서 확인 중)
+
+더블클릭하면 관리자 권한으로 다시 뜬 뒤(UAC '예' 1회) 제어창이 열림.
+- '[채권] 블커본드'에서 국고채·통안채 호가를, '[채권] 막무가내'에서 회사채 호가를 실시간으로 읽음
+  (2026-12-14 사용자: "회사채는 막무가내 대화방을 참고").
+- 받는 사람마다 체크해둔 종목/회사채 조건에 맞는 것만 그 사람과의 1:1 대화창(또는 지정한 방)에 보냄.
+
+화면
+- 맨 위: 전송 ON/OFF(시작은 항상 OFF — OFF면 "누구에게 무엇을 보냈을지"만 로그).
+- 왼쪽: 받는 사람. [추가]는 지금 열려 있는 케이본드 1:1 창/방 중에서 고름. ●받기 켜짐 ○꺼짐.
+  "(창 닫힘)"이면 그 사람 1:1 창을 열어둬야 보낼 수 있음.
+- 오른쪽 위: 국고채·통안채 체크박스. 목록 = 케이본드 종목마스터(msgissbondmast.txt, 매일 아침 갱신)의
+  만기 안 된 국고채 + 통안 별칭. 새로 추가한 사람은 전부 해제 상태로 시작(사용자 결정).
+- 오른쪽 아래: 회사채 조건. 말하듯이 입력 → 해석 결과를 목록에 보여줌. 조건 하나 안에서는 모두 만족(AND),
+  조건 여러 개는 하나라도 맞으면(OR).
+    "카드, 캐피탈"            발행사 이름에 카드 또는 캐피탈이 들어간 것
+    "28년 3월 만기 카드채"    + 만기가 2028년 3월인 것    ("28.3", "27.1~28.6", "28년"도 됨)
+    "캐피탈 AA- 이상"         + 등급 AAA~AA-               ("A+", "AA-, A+"처럼 콕 집어도 됨)
+  호가에 등급이 안 적혀 있으면 기본은 안 보냄 — "등급 표시 없는 호가도 보냄" 체크 시 보냄.
+  발행사는 글자 그대로 비교함: "국카"(국민카드 약칭)는 "카드"로 안 잡힘 → 조건에 "국카"도 넣을 것.
+- 맨 아래: 로그. 설정은 같은 폴더 kbond_forwarder_settings.json에 자동 저장(받는 사람 이름이 들어가 git에 안 올림).
+
+보내는 형태 (2026-12-14 사용자 확정, 메시지 하나는 하나로만 분류):
+  1) 거래(ㅎㅈ)       "26-8 625- 자툴 ㅎㅈ"         -> "26-8 625 거래"
+  2) 교체(호가 있음)  "통당 775 팔고 구통 76 사자"   -> "통당 775- 구통 76+ 교체"
+  3) 단일 호가        "26-8 625 팔자 20억"           -> "26-8 625- 20억"   세트/셋/숫자 두 개(1bp 이내) -> "625 63세트-"
+  4) 상대가격         "23-10 +2원팔자"               -> "23-10 +2원 팔자"
+  5) 스프레드 교체    원문 그대로
+  6) 회사채           원문 그대로
+  공통: 원 발신 딜러 서명([..] (..) <..>)은 뺌.
+
+안전장치: 감시 방에는 절대 안 보냄 / 중복 실행 차단 / 같은 사람에게 같은 내용은 60초 내 1번 /
+입력창에 쓰던 글 있으면 보류 / Enter 전에 입력창을 다시 읽어 확인 / type_keys 특수문자 이스케이프 /
+화면 잠금 중 실패는 보류로 기록.
+
+개발용(콘솔): python kbond_forwarder.pyw --selftest | --replay 300 | --gui-smoke 3 --no-elevate
+"""
+
+import argparse
+import ctypes
+import datetime
+import json
+import os
+import re
+import sys
+import time
+from ctypes import wintypes
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SETTINGS_PATH = os.path.join(HERE, "kbond_forwarder_settings.json")
+LEGACY_LIST_PATH = os.path.join(HERE, "forward_bonds.txt")
+LOG_PATH = os.path.join(HERE, "kbond_forwarder.log")
+MASTER_PATH = r"C:\KBond\KBondMessenger\data\msgissbondmast.txt"
+
+# 감시할 방과 그 방에서 가져올 것: "국고" = 국고채·통안채(회사채 제외), "회사채" = 회사채만, "전체"
+DEFAULT_SOURCES = [{"room": "[채권] 블커본드", "take": "국고"}, {"room": "[채권] 막무가내", "take": "회사채"}]
+DEFAULT_TEST_ROOM = "[채권] Test"
+MSB_ALIASES = ["구구통", "구삼통", "통당", "구통", "삼통", "통딱", "국딱"]  # 긴 이름 먼저
+POLL_MS = 300
+DEDUP_SEC = 60
+MAX_KEEP_CHARS = 20000
+REATTACH_EVERY_SEC = 5
+CHAT_CLASSES = {"TfrmDccChat": "1:1", "TfrmDetach": "방", "TfrmMultiChat": "1:N"}
+
+
+# ════════════════════════════════════════════════════════════════════
+#  Win32
+# ════════════════════════════════════════════════════════════════════
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+user32.SendMessageW.restype = ctypes.c_long
+user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_void_p]
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+kernel32.CreateMutexW.restype = wintypes.HANDLE
+kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+shell32.ShellExecuteW.restype = ctypes.c_void_p
+shell32.ShellExecuteW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                  wintypes.LPCWSTR, ctypes.c_int]
+_WM_GETTEXTLENGTH, _WM_GETTEXT = 0x000E, 0x000D
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD), ("hwndActive", wintypes.HWND),
+                ("hwndFocus", wintypes.HWND), ("hwndCapture", wintypes.HWND), ("hwndMenuOwner", wintypes.HWND),
+                ("hwndMoveSize", wintypes.HWND), ("hwndCaret", wintypes.HWND), ("rcCaret", wintypes.RECT)]
+
+
+user32.GetGUIThreadInfo.restype = wintypes.BOOL
+user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(_GUITHREADINFO)]
+
+
+def message_box(text, title="케이본드 호가 전달기"):
+    user32.MessageBoxW(None, text, title, 0x40)
+
+
+def is_admin():
+    try:
+        return bool(shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def relaunch_as_admin(argv):
+    params = " ".join('"%s"' % a for a in [os.path.abspath(__file__)] + argv)
+    rc = shell32.ShellExecuteW(None, "runas", sys.executable, params, HERE, 1)
+    return (rc or 0) > 32
+
+
+_mutexes = []
+
+
+def ensure_single_instance():
+    h = kernel32.CreateMutexW(None, False, "Local\\kbond_forwarder")
+    already = ctypes.get_last_error() == 183
+    _mutexes.append(h)
+    return not already
+
+
+def get_text_length(hwnd):
+    return user32.SendMessageW(hwnd, _WM_GETTEXTLENGTH, 0, None)
+
+
+def get_text(hwnd):
+    n = get_text_length(hwnd)
+    if n <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(n + 2)
+    user32.SendMessageW(hwnd, _WM_GETTEXT, len(buf), ctypes.cast(buf, ctypes.c_void_p))
+    return buf.value
+
+
+def get_focused_hwnd():
+    fg = user32.GetForegroundWindow()
+    if not fg:
+        return None
+    info = _GUITHREADINFO()
+    info.cbSize = ctypes.sizeof(_GUITHREADINFO)
+    if not user32.GetGUIThreadInfo(user32.GetWindowThreadProcessId(fg, None), ctypes.byref(info)):
+        return None
+    return int(info.hwndFocus) if info.hwndFocus else None
+
+
+def _win32gui():
+    import win32gui
+    return win32gui
+
+
+def list_chat_windows():
+    wg = _win32gui()
+    out = []
+
+    def cb(h, _):
+        cls = wg.GetClassName(h)
+        if cls in CHAT_CLASSES and wg.IsWindowVisible(h):
+            t = wg.GetWindowText(h)
+            if t:
+                out.append((h, t, CHAT_CLASSES[cls]))
+        return True
+
+    wg.EnumWindows(cb, None)
+    return out
+
+
+def find_chat_window(title):
+    return next((h for h, t, _ in list_chat_windows() if t == title), None)
+
+
+def _visible_children(hwnd, classes):
+    wg = _win32gui()
+    kids = []
+    wg.EnumChildWindows(hwnd, lambda c, _: kids.append(c) or True, None)
+    return [(c, wg.GetWindowRect(c)) for c in kids if wg.GetClassName(c) in classes and wg.IsWindowVisible(c)]
+
+
+def find_history_control(hwnd):
+    kids = _visible_children(hwnd, {"TJvRichEdit"})
+    if not kids:
+        raise RuntimeError("대화 이력 컨트롤을 못 찾음")
+    return max(kids, key=lambda k: (k[1][2] - k[1][0]) * (k[1][3] - k[1][1]))[0]
+
+
+def find_compose_control(hwnd):
+    """입력창 = 보이는 TRichEdit/TRxRichEdit 중 가장 아래 것(1:1·1:N=TRichEdit, 방=TRxRichEdit, 2026-12-14 실측)."""
+    kids = _visible_children(hwnd, {"TRichEdit", "TRxRichEdit"})
+    if not kids:
+        raise RuntimeError("입력창을 못 찾음")
+    return max(kids, key=lambda k: k[1][1])[0]
+
+
+# ════════════════════════════════════════════════════════════════════
+#  국고채 목록(케이본드 종목마스터)
+# ════════════════════════════════════════════════════════════════════
+def load_master_codes(path=MASTER_PATH):
+    today = datetime.date.today().isoformat()
+    codes = set()
+    try:
+        with open(path, encoding="cp949", errors="replace") as f:
+            for line in f:
+                r = line.split("|")
+                if len(r) > 3 and r[1].startswith("국고"):
+                    m = re.search(r"\((\d{2}-\d{1,2})\)", r[1])
+                    if m and r[3].strip() >= today:
+                        codes.add(m.group(1))
+    except OSError:
+        return []
+    return sorted(codes, key=lambda c: tuple(int(x) for x in c.split("-")))
+
+
+# ════════════════════════════════════════════════════════════════════
+#  메시지 분류
+# ════════════════════════════════════════════════════════════════════
+HEADER_RE = re.compile(r"^(?P<sender>.+?)\s*\((?P<time>\d{2}:\d{2}:\d{2})\)\s*:\s*(?P<msg>.*)$")
+SYSTEM_LINE_RE = re.compile(r"님이 (입장|퇴장)")
+SIG_TAIL_RE = re.compile(r"\s*[\[(][^\[\]()]*[\])]\s*$")
+ANGLE_SIG_RE = re.compile(r"\s*<[^<>]*>\s*$")
+
+BOND_PAT = r"\d{2}-\d{1,2}|" + "|".join(MSB_ALIASES)
+_NB = r"(?<![0-9A-Za-z가-힣\-./])"
+_Q = r"(?P<q1>\d{2,3})(?:(?:\s*/\s*|\s+)(?P<q2>\d{2,3}))?"
+LEG_RE = re.compile(
+    _NB + r"(?P<bond>" + BOND_PAT + r")\s+" + _Q + r"\s*(?:세트|셋)?\s*"
+    r"(?P<dir>[+\-]|사자|팔자|사고|팔고|사는|파는)(?!\d)"
+    r"(?:\s+(?P<qty>\d{1,4})(?![\d.\-])\s*억?)?")
+TRADE_RE = re.compile(_NB + r"(?P<bond>" + BOND_PAT + r")\s+" + _Q + r"(?!\d)")
+REL_RE = re.compile(_NB + r"(?P<bond>" + BOND_PAT + r")\s*(?P<adj>[+\-]\d+(?:\.\d+)?)\s*원\s*(?P<dir>사자|팔자)")
+BOND_TOKEN_RE = re.compile(_NB + r"(?P<bond>" + BOND_PAT + r")(?![\d가-힣])")
+# 회사채: 만기일("27.6.25", "28 05 12", "10/1") + 방향 표시. 2026-12-14 막무가내 실데이터로 "팔거나",
+# "교체", 끝의 "-"/"+", 띄어쓴 날짜까지 넓힘.
+MSG_DATE_RE = re.compile(r"(?<![\d.])(?P<y>\d{2})\.(?P<m>\d{1,2})\.\d{1,2}(?!\d)"
+                         r"|(?<!\d)(?<!\d\s)(?P<y2>\d{2}) (?P<m2>\d{2}) \d{2}(?!\s?\d)")
+MD_DATE_RE = re.compile(r"(?<![\d/])\d{1,2}/\d{1,2}(?![\d/])")
+CORP_DIR_RE = re.compile(r"사자|팔자|매도|매수|팔거나|사거나|교체|[+\-]$")
+CONFIRM_MARK = "ㅎㅈ"
+_SIGN = {"+": "+", "사자": "+", "사고": "+", "사는": "+", "-": "-", "팔자": "-", "팔고": "-", "파는": "-"}
+_SWITCH_ONLY = {"사고", "사는", "팔고", "파는"}
+
+RATING_ORDER = ["AAA", "AA+", "AA", "AA-", "A+", "A", "A-", "BBB+", "BBB", "BBB-", "BB+", "BB", "BB-"]
+RATING_RE = re.compile(r"(?<![A-Za-z0-9])(AAA|AA[+\-0]?|A[+\-0]?|BBB[+\-0]?|BB[+\-0]?)(?![A-Za-z0-9])", re.I)
+
+
+def norm_rating(s):
+    s = s.upper()
+    return s[:-1] if s.endswith("0") else s
+
+
+def corp_attrs(msg):
+    """회사채 메시지 -> {"ym": (2028, 3) 또는 None, "rating": "AA-" 또는 None}"""
+    ym = None
+    m = MSG_DATE_RE.search(msg)
+    if m:
+        y, mo = (m.group("y"), m.group("m")) if m.group("y") else (m.group("y2"), m.group("m2"))
+        if 1 <= int(mo) <= 12:
+            ym = (2000 + int(y), int(mo))
+    r = RATING_RE.search(msg)
+    return {"ym": ym, "rating": norm_rating(r.group(1)) if r else None}
+
+
+def _collapse(s):
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _quote_text(q1, q2):
+    if not q2:
+        return q1
+    val = lambda s: int(s) / 10.0 if len(s) == 3 else float(int(s))  # noqa: E731
+    diff = abs(val(q1) - val(q2))
+    return None if diff == 0 or diff > 1.0 else "%s %s세트" % (q1, q2)
+
+
+def _item(kind, text, key, bonds=(), corp=False, attrs=None):
+    return {"kind": kind, "text": text, "key": key, "bonds": list(bonds), "corp": corp, "attrs": attrs}
+
+
+def classify(msg):
+    msg = _collapse(msg)
+    if not msg:
+        return []
+    if CONFIRM_MARK in msg:  # 1) 거래
+        m = TRADE_RE.search(msg)
+        if not m:
+            return []
+        q = _quote_text(m.group("q1"), m.group("q2")) or m.group("q1")
+        b = m.group("bond")
+        return [_item("거래", "%s %s 거래" % (b, q), ("거래", b, q), [b])]
+
+    legs = []  # 2)·3)
+    for m in LEG_RE.finditer(msg):
+        q = _quote_text(m.group("q1"), m.group("q2"))
+        if q is None:
+            continue
+        d = m.group("dir")
+        legs.append({"bond": m.group("bond"), "quote": q, "sign": _SIGN[d], "sw": d in _SWITCH_ONLY,
+                     "qty": m.group("qty")})
+    if len(legs) == 2 and legs[0]["sign"] != legs[1]["sign"]:
+        a, b = legs
+        text = "%s %s%s %s %s%s 교체" % (a["bond"], a["quote"], a["sign"], b["bond"], b["quote"], b["sign"])
+        qty = b["qty"] or a["qty"]
+        if qty:
+            text += " %s억" % qty
+        return [_item("교체", text, ("교체",) + tuple(a[k] for k in ("bond", "quote", "sign"))
+                      + tuple(b[k] for k in ("bond", "quote", "sign")), [a["bond"], b["bond"]])]
+    if legs and not any(l["sw"] for l in legs) and len({l["sign"] for l in legs}) == 1:
+        out = []
+        for l in legs:
+            text = "%s %s%s" % (l["bond"], l["quote"], l["sign"]) + (" %s억" % l["qty"] if l["qty"] else "")
+            out.append(_item("호가", text, ("호가", l["bond"], l["quote"], l["sign"]), [l["bond"]]))
+        return out
+
+    m = REL_RE.search(msg)  # 4)
+    if m:
+        text = "%s %s원 %s" % (m.group("bond"), m.group("adj"), m.group("dir"))
+        return [_item("상대가격", text, ("상대가격", text), [m.group("bond")])]
+
+    if "교체" in msg:  # 5) — 국고채 코드 2개 이상일 때만(회사채 교체는 6)으로)
+        bonds = [m.group("bond") for m in BOND_TOKEN_RE.finditer(msg)]
+        if len(set(bonds)) >= 2:
+            return [_item("스프레드교체", msg, ("스프레드교체", msg), bonds)]
+
+    if (MSG_DATE_RE.search(msg) or MD_DATE_RE.search(msg)) and CORP_DIR_RE.search(msg):  # 6)
+        return [_item("회사채", msg, ("회사채", msg), corp=True, attrs=corp_attrs(msg))]
+    return []
+
+
+def group_messages(lines):
+    msgs, cur = [], None
+    for raw in lines:
+        s = raw.strip()
+        if not s:
+            continue
+        m = HEADER_RE.match(s)
+        if m:
+            cur = {"sender": m.group("sender"), "parts": [m.group("msg")], "raw": s}
+            msgs.append(cur)
+        elif SYSTEM_LINE_RE.search(s) and len(s) < 40:
+            cur = None
+        elif cur is not None:
+            cur["parts"].append(s)
+            cur["raw"] += " / " + s
+    for mm in msgs:
+        body = SIG_TAIL_RE.sub("", " ".join(mm["parts"]).strip())
+        mm["body"] = ANGLE_SIG_RE.sub("", body)
+    return msgs
+
+
+def new_suffix(old, new, log):
+    if not old:
+        return ""
+    if new.startswith(old):
+        return new[len(old):]
+    marker = old[-200:]
+    i = new.find(marker)
+    if i != -1:
+        return new[i + len(marker):]
+    log("[경고] 이전 위치를 못 찾음(이력 창이 새로고침된 듯) — 이번 폴링은 건너뜀")
+    return ""
+
+
+# ════════════════════════════════════════════════════════════════════
+#  회사채 조건 (말하듯이 입력 -> 발행사/만기/등급)
+# ════════════════════════════════════════════════════════════════════
+_RULE_RATING_RE = re.compile(
+    r"(?<![A-Za-z0-9])(AAA|AA[+\-0]?|A[+\-0]?|BBB[+\-0]?|BB[+\-0]?)(?![A-Za-z0-9])\s*(이상|이하)?", re.I)
+_YM_RE = re.compile(r"(?:20)?(?P<y>\d{2})\s*(?:년\s*(?P<m1>\d{1,2})\s*월|[.\-/]\s*(?P<m2>\d{1,2})(?![\d.]))")
+_Y_RE = re.compile(r"(?:20)?(?P<y>\d{2})\s*년")
+_STOPWORDS = {"만기", "회사채", "채권", "채", "이상", "이하", "등급", "물", "의", "및", "또는", "그리고", "월", "년"}
+
+
+def _parse_ym(s, end=False):
+    m = _YM_RE.search(s)
+    if m:
+        mo = int(m.group("m1") or m.group("m2"))
+        if 1 <= mo <= 12:
+            return (2000 + int(m.group("y")), mo), m.span()
+    m = _Y_RE.search(s)
+    if m:
+        return (2000 + int(m.group("y")), 12 if end else 1), m.span()
+    return None, None
+
+
+def parse_rule(text):
+    """'28년 3월 만기 카드채 AA- 이상' -> {"text","issuers","mat":[[y,m],[y,m]]|None,"ratings":[...]}. 못 읽으면 None."""
+    t = text.strip()
+    rest = t
+    ratings = set()
+    for m in _RULE_RATING_RE.finditer(t):
+        r = norm_rating(m.group(1))
+        if r not in RATING_ORDER:
+            continue
+        i = RATING_ORDER.index(r)
+        ratings |= set(RATING_ORDER[:i + 1] if m.group(2) == "이상" else
+                       RATING_ORDER[i:] if m.group(2) == "이하" else [r])
+    rest = _RULE_RATING_RE.sub(" ", rest)
+
+    mat = None
+    if "~" in rest:
+        left, right = rest.split("~", 1)
+        a, sa = _parse_ym(left)
+        b, sb = _parse_ym(right, end=True)
+        if a and b:
+            mat = [list(a), list(b)]
+            rest = left[:sa[0]] + " " + left[sa[1]:] + " " + right[:sb[0]] + " " + right[sb[1]:]
+    if mat is None:
+        m = _YM_RE.search(rest)
+        if m and 1 <= int(m.group("m1") or m.group("m2")) <= 12:
+            ym = [2000 + int(m.group("y")), int(m.group("m1") or m.group("m2"))]
+            mat = [ym, ym]
+            rest = rest[:m.start()] + " " + rest[m.end():]
+        else:
+            m = _Y_RE.search(rest)
+            if m:
+                y = 2000 + int(m.group("y"))
+                mat = [[y, 1], [y, 12]]
+                rest = rest[:m.start()] + " " + rest[m.end():]
+
+    issuers = []
+    for w in re.split(r"[\s,，·/]+", rest):
+        w = w.strip()
+        if not w or w in _STOPWORDS or w.isdigit():
+            continue
+        if len(w) > 1 and w.endswith("채"):
+            w = w[:-1]
+        if w and w not in _STOPWORDS and w not in issuers:
+            issuers.append(w)
+    if not (issuers or mat or ratings):
+        return None
+    return {"text": t, "issuers": issuers, "mat": mat,
+            "ratings": [r for r in RATING_ORDER if r in ratings]}
+
+
+def describe_rule(rule):
+    parts = []
+    if rule["issuers"]:
+        parts.append("발행사: " + "·".join(rule["issuers"]))
+    if rule["mat"]:
+        a, b = rule["mat"]
+        parts.append("만기: %d.%02d" % tuple(a) + ("" if a == b else "~%d.%02d" % tuple(b)))
+    rs = rule["ratings"]
+    if rs:
+        idx = [RATING_ORDER.index(r) for r in rs]
+        contiguous = idx == list(range(idx[0], idx[0] + len(idx)))
+        if contiguous and idx[0] == 0 and len(rs) > 1:
+            parts.append("등급: %s 이상" % rs[-1])
+        elif contiguous and idx[-1] == len(RATING_ORDER) - 1 and len(rs) > 1:
+            parts.append("등급: %s 이하" % rs[0])
+        else:
+            parts.append("등급: " + ", ".join(rs))
+    return " · ".join(parts)
+
+
+def rule_matches(rule, item, include_unrated):
+    text, attrs = item["text"], item["attrs"] or {}
+    if rule["issuers"] and not any(w in text for w in rule["issuers"]):
+        return False
+    if rule["mat"]:
+        ym = attrs.get("ym")
+        if not ym or not (tuple(rule["mat"][0]) <= tuple(ym) <= tuple(rule["mat"][1])):
+            return False
+    if rule["ratings"]:
+        r = attrs.get("rating")
+        if r is None:
+            return include_unrated
+        if r not in rule["ratings"]:
+            return False
+    return True
+
+
+# ════════════════════════════════════════════════════════════════════
+#  설정
+# ════════════════════════════════════════════════════════════════════
+class Settings:
+    def __init__(self, path=SETTINGS_PATH):
+        self.path = path
+        self.data = {"sources": [dict(s) for s in DEFAULT_SOURCES], "dedup_sec": DEDUP_SEC, "recipients": []}
+
+    def load(self, log):
+        if os.path.exists(self.path):
+            with open(self.path, encoding="utf-8") as f:
+                self.data.update(json.load(f))
+        elif os.path.exists(LEGACY_LIST_PATH):
+            self._migrate_legacy(log)
+        if "source_room" in self.data:  # v0.3 설정 -> 감시 방 여러 개로
+            self.data.pop("source_room")
+            self.data["sources"] = [dict(s) for s in DEFAULT_SOURCES]
+        for r in self.data["recipients"]:
+            r.setdefault("enabled", True)
+            r.setdefault("bonds", [])
+            r.setdefault("corp_all", False)
+            r.setdefault("corp_unrated", False)
+            rules = r.setdefault("corp_rules", [])
+            for kw in r.pop("corp_keywords", []):  # v0.3 회사채 단어 -> 조건
+                pr = parse_rule(kw)
+                if pr:
+                    rules.append(pr)
+        self.save()
+
+    def _migrate_legacy(self, log):
+        bonds, rules, corp_all = [], [], False
+        with open(LEGACY_LIST_PATH, encoding="utf-8-sig") as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                if line == "회사채전체":
+                    corp_all = True
+                elif re.fullmatch(BOND_PAT, line):
+                    bonds.append(line)
+                elif parse_rule(line):
+                    rules.append(parse_rule(line))
+        self.data["recipients"].append({"name": DEFAULT_TEST_ROOM, "enabled": True, "bonds": bonds,
+                                        "corp_all": corp_all, "corp_unrated": False, "corp_rules": rules})
+        log("이전 forward_bonds.txt 목록(%d종목)을 '%s' 받는 사람으로 옮김" % (len(bonds), DEFAULT_TEST_ROOM))
+
+    def save(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, self.path)
+
+    @property
+    def sources(self):
+        return self.data["sources"]
+
+    @property
+    def source_rooms(self):
+        return {s["room"] for s in self.sources}
+
+    @property
+    def recipients(self):
+        return self.data["recipients"]
+
+    def get(self, name):
+        return next((r for r in self.recipients if r["name"] == name), None)
+
+
+def source_takes(take, item):
+    return take == "전체" or (take == "회사채") == item["corp"]
+
+
+def recipient_wants(r, item):
+    if not r["enabled"]:
+        return False
+    if item["corp"]:
+        return r["corp_all"] or any(rule_matches(rule, item, r["corp_unrated"]) for rule in r["corp_rules"])
+    return any(b in r["bonds"] for b in item["bonds"])
+
+
+def recipient_has_any(r):
+    return r["enabled"] and (r["bonds"] or r["corp_all"] or r["corp_rules"])
+
+
+# ════════════════════════════════════════════════════════════════════
+#  전달 엔진
+# ════════════════════════════════════════════════════════════════════
+_TYPE_KEYS_SPECIAL = re.compile(r"([+^%~(){}\[\]])")
+
+
+def ts():
+    return datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
+
+
+def write_log_file(line):
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def wait_for_text(hwnd, text, timeout=1.5):
+    """type_keys는 키 입력을 대기열에 넣고 바로 돌아옴 — 케이본드가 아직 다 처리 못 했을 수 있음.
+    2026-12-14 실사용: 바로 읽으면 '2', '통'처럼 앞부분만 보여서 정상 전송을 취소했음 → 다 들어올 때까지 기다림.
+    의도한 문구의 앞부분이 아닌 게 보이면(엉뚱한 입력) 즉시 실패."""
+    deadline = time.time() + timeout
+    while True:
+        typed = _collapse(get_text(hwnd))
+        if typed == text:
+            return True, typed
+        if not text.startswith(typed) or time.time() > deadline:
+            return False, typed
+        time.sleep(0.02)
+
+
+def wait_until_empty(hwnd, timeout=1.0):
+    deadline = time.time() + timeout
+    while get_text_length(hwnd) > 0:
+        if time.time() > deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+class Engine:
+    def __init__(self, settings, log, can_send=True):
+        self.s = settings
+        self.log = log
+        self.can_send = can_send
+        self.enabled = False
+        self.recent = {}
+        self.stats = {"detected": 0, "sent": 0, "held": 0, "noone": 0}
+        self.src = {}  # room -> {"hwnd","prev","plen","last_try","last_err"}
+        self._compose_cache = {}
+
+    def set_enabled(self, on):
+        if on:
+            reason = None
+            if not self.can_send:
+                reason = "이 실행 모드에서는 전송할 수 없음"
+            elif not is_admin():
+                reason = "관리자 권한이 아님(케이본드가 관리자 권한이라 입력이 막힘) — 파일을 다시 더블클릭해서 '예'를 눌러주세요"
+            elif not any(recipient_has_any(r) for r in self.s.recipients):
+                reason = "받기가 켜져 있고 종목/회사채 조건이 있는 받는 사람이 없음"
+            if reason:
+                self.log("[ON 거부] " + reason)
+                return False
+        self.enabled = on
+        self.log("전송 ON — 지금부터 실제로 보냅니다" if on else "전송 OFF — 감지·로그만 합니다(전송 안 함)")
+        return True
+
+    def poll(self):
+        wg = _win32gui()
+        for src in self.s.sources:
+            room = src["room"]
+            st = self.src.setdefault(room, {"hwnd": None, "prev": "", "plen": 0, "last_try": 0.0, "last_err": None})
+            if st["hwnd"] is None or not wg.IsWindow(st["hwnd"]):
+                if time.time() - st["last_try"] < REATTACH_EVERY_SEC:
+                    continue
+                st["last_try"] = time.time()
+                try:
+                    h = find_chat_window(room)
+                    if not h:
+                        raise RuntimeError("'%s' 창이 열려 있지 않음" % room)
+                    st["hwnd"] = find_history_control(h)
+                    st["prev"] = get_text(st["hwnd"])
+                    st["plen"] = len(st["prev"])
+                    st["last_err"] = None
+                    self.log("감시 시작: %s (%s, 기존 이력 %d자는 무시)" % (room, src["take"], st["plen"]))
+                except Exception as e:
+                    if str(e) != st["last_err"]:
+                        self.log("[대기] %s — 창을 열어두면 자동으로 연결합니다" % e)
+                        st["last_err"] = str(e)
+                    st["hwnd"] = None
+                continue
+            n = get_text_length(st["hwnd"])
+            if n == st["plen"]:
+                continue
+            cur = get_text(st["hwnd"])
+            suffix = new_suffix(st["prev"], cur, self.log)
+            st["prev"], st["plen"] = cur[-MAX_KEEP_CHARS:], len(cur)
+            if suffix:
+                self.handle_lines(suffix.split("\r\n"), src["take"])
+
+    def handle_lines(self, lines, take, replay=False):
+        dedup = self.s.data.get("dedup_sec", DEDUP_SEC)
+        for mm in group_messages(lines):
+            for item in classify(mm["body"]):
+                if not source_takes(take, item):
+                    continue
+                self.stats["detected"] += 1
+                targets = [r["name"] for r in self.s.recipients if recipient_wants(r, item)]
+                if not targets:
+                    self.stats["noone"] += 1
+                    if replay:
+                        self.log("[받을 사람 없음·%s] %s" % (item["kind"], item["text"]))
+                    continue
+                for name in targets:
+                    if not replay:
+                        k = (name,) + tuple(item["key"])
+                        last = self.recent.get(k)
+                        if last is not None and time.time() - last < dedup:
+                            continue
+                        self.recent[k] = time.time()
+                    if self.enabled and not replay:
+                        self.send(name, item["text"])
+                    else:
+                        self.log("[OFF·%s] → %s : %s" % (item["kind"], name, item["text"]))
+
+    def hold(self, name, text, reason):
+        self.stats["held"] += 1
+        self.log("[보류] → %s : %s — %s" % (name, text, reason))
+
+    def _compose_for(self, name):
+        wg = _win32gui()
+        c = self._compose_cache.get(name)
+        if c and wg.IsWindow(c):
+            return c
+        h = find_chat_window(name)
+        if not h:
+            return None
+        c = find_compose_control(h)
+        self._compose_cache[name] = c
+        return c
+
+    def send(self, name, text):
+        if name in self.s.source_rooms:  # 감시하는 방에는 절대 안 보냄
+            self.hold(name, text, "감시 대상 방에는 보내지 않음")
+            return
+        try:
+            c = self._compose_for(name)
+            if not c:
+                self.hold(name, text, "창이 열려 있지 않음 — 그 사람과의 1:1 창을 열어두세요")
+                return
+            if get_text_length(c) > 0:
+                self.hold(name, text, "입력창에 작성 중인 글이 있음")
+                return
+            from pywinauto.controls.hwndwrapper import HwndWrapper
+            box = HwndWrapper(c)
+            t0 = time.perf_counter()
+            if get_focused_hwnd() != c:
+                box.click_input()
+            box.type_keys(_TYPE_KEYS_SPECIAL.sub(r"{\1}", text), with_spaces=True, pause=0.01)
+            ok, typed = wait_for_text(c, text)
+            if not ok:
+                box.type_keys("^a{DEL}")
+                self.hold(name, text, "입력창 내용이 의도와 다름(%r) — 지우고 취소" % typed)
+                return
+            box.type_keys("{ENTER}")
+            self.stats["sent"] += 1
+            self.log("[전송] → %s : %s  (%dms)" % (name, text, (time.perf_counter() - t0) * 1000))
+            if not wait_until_empty(c):
+                self.log("[경고] '%s' 창에서 Enter 후에도 입력창이 비지 않음 — Enter로 전송이 안 되는 창일 수 있음" % name)
+        except Exception as e:
+            self.hold(name, text, "전송 실패: %s (화면 잠금 중이면 잠금 해제 후 들어오는 호가부터 다시 보냄)" % e)
+
+
+# ════════════════════════════════════════════════════════════════════
+#  화면
+# ════════════════════════════════════════════════════════════════════
+def run_gui(smoke_seconds=None):
+    import tkinter as tk
+
+    BOLD = ("맑은 고딕", 10, "bold")
+    root = tk.Tk()
+    root.geometry("1100x820")
+
+    btn = tk.Button(root, font=("맑은 고딕", 15, "bold"))
+    btn.pack(fill="x", padx=8, pady=(8, 2))
+    stats_var = tk.StringVar()
+    tk.Label(root, textvariable=stats_var, anchor="w").pack(fill="x", padx=8)
+
+    logf = tk.Frame(root)
+    logf.pack(side="bottom", fill="x", padx=8, pady=(4, 8))
+    lsb = tk.Scrollbar(logf)
+    lsb.pack(side="right", fill="y")
+    loglb = tk.Listbox(logf, height=9, font=("맑은 고딕", 9), yscrollcommand=lsb.set)
+    loglb.pack(side="left", fill="both", expand=True)
+    lsb.config(command=loglb.yview)
+
+    def log(msg):
+        line = "[%s] %s" % (ts(), msg)
+        write_log_file(line)
+        loglb.insert("end", line)
+        if loglb.size() > 600:
+            loglb.delete(0, loglb.size() - 600)
+        loglb.see("end")
+
+    settings = Settings()
+    settings.load(log)
+    engine = Engine(settings, log, can_send=True)
+    root.title("케이본드 호가 전달기 — 감시: " + ", ".join("%s(%s)" % (s["room"], s["take"]) for s in settings.sources))
+    state = {"codes": load_master_codes(), "master_mtime": None, "sel": None, "tick": 0}
+    try:
+        state["master_mtime"] = os.path.getmtime(MASTER_PATH)
+    except OSError:
+        log("[경고] 종목마스터 파일이 없음: %s — 통안 별칭만 표시" % MASTER_PATH)
+
+    pane = tk.PanedWindow(root, orient="horizontal", sashwidth=6)
+    pane.pack(fill="both", expand=True, padx=8, pady=4)
+    left = tk.Frame(pane)
+    right = tk.Frame(pane)
+    pane.add(left, minsize=270)
+    pane.add(right, minsize=600)
+
+    # ── 왼쪽: 받는 사람 ──
+    tk.Label(left, text="받는 사람  (●받기 켜짐 ○꺼짐)", font=BOLD).pack(anchor="w")
+    rbtns = tk.Frame(left)
+    rbtns.pack(side="bottom", fill="x", pady=(4, 0))
+    rlist = tk.Listbox(left, exportselection=False, font=("맑은 고딕", 10))
+    rlist.pack(fill="both", expand=True)
+
+    # ── 오른쪽: 국고채 체크 / 회사채 조건 ──
+    title_var = tk.StringVar(value="왼쪽에서 받는 사람을 고르세요")
+    tk.Label(right, textvariable=title_var, font=BOLD, anchor="w").pack(fill="x")
+    allf = tk.Frame(right)
+    allf.pack(fill="x")
+
+    corpf = tk.LabelFrame(right, text="회사채 조건 (막무가내 방)  — 조건 하나 안은 모두 만족, 여러 조건은 하나라도 맞으면 보냄",
+                          font=BOLD)
+    corpf.pack(side="bottom", fill="x", pady=(6, 0))
+    area = tk.Frame(right)
+    area.pack(fill="both", expand=True)
+    canvas = tk.Canvas(area, highlightthickness=0)
+    csb = tk.Scrollbar(area, orient="vertical", command=canvas.yview)
+    grid = tk.Frame(canvas)
+    grid.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+    canvas.create_window((0, 0), window=grid, anchor="nw")
+    canvas.configure(yscrollcommand=csb.set)
+    canvas.pack(side="left", fill="both", expand=True)
+    csb.pack(side="right", fill="y")
+    canvas.bind("<Enter>", lambda e: canvas.bind_all(
+        "<MouseWheel>", lambda ev: canvas.yview_scroll(int(-ev.delta / 120), "units")))
+    canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+
+    corp_all_var = tk.IntVar()
+    corp_unrated_var = tk.IntVar()
+    rule_var = tk.StringVar()
+    top_c = tk.Frame(corpf)
+    top_c.pack(fill="x")
+    tk.Label(corpf, text="예) 카드, 캐피탈   /   28년 3월 만기 카드채   /   27.1~28.6 캐피탈 AA- 이상   /   A+ 카드",
+             fg="#555").pack(anchor="w")
+    entf = tk.Frame(corpf)
+    entf.pack(fill="x", pady=2)
+    rule_entry = tk.Entry(entf, textvariable=rule_var, font=("맑은 고딕", 10))
+    rule_entry.pack(side="left", fill="x", expand=True)
+    rules_lb = tk.Listbox(corpf, height=4, font=("맑은 고딕", 10), exportselection=False)
+    rules_lb.pack(fill="x")
+
+    def selected():
+        return settings.get(state["sel"]) if state["sel"] else None
+
+    def refresh_rlist():
+        titles = {t for _, t, _ in list_chat_windows()}
+        names = [r["name"] for r in settings.recipients]
+        rlist.delete(0, "end")
+        for r in settings.recipients:
+            n = len([b for b in r["bonds"] if b in state["codes"] or b in MSB_ALIASES])
+            corp = " +회사채(전체)" if r["corp_all"] else (" +회사채 %d조건" % len(r["corp_rules"]) if r["corp_rules"] else "")
+            closed = "" if r["name"] in titles else "  (창 닫힘)"
+            rlist.insert("end", "%s %s  [%d종목%s]%s" % ("●" if r["enabled"] else "○", r["name"], n, corp, closed))
+        if state["sel"] in names:
+            rlist.selection_set(names.index(state["sel"]))
+
+    def save_and_refresh():
+        settings.save()
+        refresh_rlist()
+
+    def refresh_rules():
+        rules_lb.delete(0, "end")
+        r = selected()
+        if not r:
+            return
+        for rule in r["corp_rules"]:
+            rules_lb.insert("end", "  %s      ← \"%s\"" % (describe_rule(rule), rule["text"]))
+        corp_all_var.set(1 if r["corp_all"] else 0)
+        corp_unrated_var.set(1 if r["corp_unrated"] else 0)
+
+    def rebuild_grid():
+        for w in grid.winfo_children():
+            w.destroy()
+        r = selected()
+        refresh_rules()
+        if not r:
+            title_var.set("왼쪽에서 받는 사람을 고르세요")
+            return
+        title_var.set("'%s'에게 보낼 국고채·통안채 (블커본드 방)" % r["name"])
+        cols, row = 9, 0
+
+        def section(label, codes):
+            nonlocal row
+            tk.Label(grid, text=label, font=BOLD, anchor="w").grid(row=row, column=0, columnspan=cols, sticky="w",
+                                                                   pady=(6, 0))
+            row += 1
+            for i, code in enumerate(codes):
+                v = tk.IntVar(value=1 if code in r["bonds"] else 0)
+
+                def on_toggle(c=code, var=v):
+                    rr = selected()
+                    if not rr:
+                        return
+                    if var.get() and c not in rr["bonds"]:
+                        rr["bonds"].append(c)
+                    elif not var.get() and c in rr["bonds"]:
+                        rr["bonds"].remove(c)
+                    save_and_refresh()
+
+                tk.Checkbutton(grid, text=code, variable=v, command=on_toggle, width=7, anchor="w").grid(
+                    row=row + i // cols, column=i % cols, sticky="w")
+            row += (len(codes) + cols - 1) // cols
+
+        section("통안 별칭", MSB_ALIASES)
+        section("국고채 — 케이본드 종목마스터, 만기 안 된 %d종목" % len(state["codes"]), state["codes"])
+
+    def on_select(_=None):
+        sel = rlist.curselection()
+        if sel:
+            state["sel"] = settings.recipients[sel[0]]["name"]
+            rebuild_grid()
+
+    rlist.bind("<<ListboxSelect>>", on_select)
+
+    def set_all(on):
+        r = selected()
+        if r:
+            r["bonds"] = list(MSB_ALIASES + state["codes"]) if on else []
+            save_and_refresh()
+            rebuild_grid()
+
+    tk.Button(allf, text="전체 선택", command=lambda: set_all(True)).pack(side="left")
+    tk.Button(allf, text="전체 해제", command=lambda: set_all(False)).pack(side="left", padx=4)
+
+    def on_corp_flags():
+        r = selected()
+        if r:
+            r["corp_all"] = bool(corp_all_var.get())
+            r["corp_unrated"] = bool(corp_unrated_var.get())
+            save_and_refresh()
+
+    def add_rule(_=None):
+        r = selected()
+        if not r:
+            log("[회사채 조건] 먼저 왼쪽에서 받는 사람을 고르세요")
+            return
+        rule = parse_rule(rule_var.get())
+        if not rule:
+            log("[회사채 조건] 알아듣지 못했습니다: %r — 발행사/만기/등급 중 하나는 있어야 함" % rule_var.get())
+            return
+        r["corp_rules"].append(rule)
+        rule_var.set("")
+        save_and_refresh()
+        refresh_rules()
+        log("'%s' 회사채 조건 추가: %s" % (r["name"], describe_rule(rule)))
+
+    def remove_rule():
+        r = selected()
+        sel = rules_lb.curselection()
+        if r and sel:
+            rule = r["corp_rules"].pop(sel[0])
+            save_and_refresh()
+            refresh_rules()
+            log("'%s' 회사채 조건 삭제: %s" % (r["name"], describe_rule(rule)))
+
+    tk.Checkbutton(top_c, text="회사채 전체", variable=corp_all_var, command=on_corp_flags).pack(side="left")
+    tk.Checkbutton(top_c, text="등급 표시 없는 호가도 보냄(등급 조건이 있을 때)", variable=corp_unrated_var,
+                   command=on_corp_flags).pack(side="left", padx=12)
+    tk.Button(entf, text="조건 추가", command=add_rule).pack(side="left", padx=4)
+    tk.Button(entf, text="선택한 조건 삭제", command=remove_rule).pack(side="left")
+    rule_entry.bind("<Return>", add_rule)
+
+    def add_recipient():
+        existing = {r["name"] for r in settings.recipients}
+        cands = sorted([(kind, t) for _, t, kind in list_chat_windows()
+                        if t not in settings.source_rooms and t not in existing], key=lambda x: (x[0] != "1:1", x[1]))
+        if not cands:
+            log("[추가] 추가할 수 있는 창이 없음 — 보낼 사람과의 1:1 창을 먼저 열어주세요")
+            return
+        dlg = tk.Toplevel(root)
+        dlg.title("받는 사람 추가 — 지금 열려 있는 케이본드 창")
+        dlg.geometry("360x420")
+        tk.Label(dlg, text="보낼 대상을 고르세요(여러 개 선택 가능)").pack(anchor="w", padx=8, pady=4)
+        lb = tk.Listbox(dlg, selectmode="extended", font=("맑은 고딕", 10))
+        lb.pack(fill="both", expand=True, padx=8)
+        for kind, t in cands:
+            lb.insert("end", "%s   (%s)" % (t, kind))
+
+        def ok():
+            for i in lb.curselection():
+                t = cands[i][1]
+                settings.recipients.append({"name": t, "enabled": True, "bonds": [], "corp_all": False,
+                                            "corp_unrated": False, "corp_rules": []})
+                log("받는 사람 추가: %s — 종목은 전부 해제 상태, 오른쪽에서 체크하세요" % t)
+                state["sel"] = t
+            save_and_refresh()
+            rebuild_grid()
+            dlg.destroy()
+
+        tk.Button(dlg, text="추가", command=ok).pack(pady=6)
+        lb.bind("<Double-Button-1>", lambda e: ok())
+
+    def remove_recipient():
+        r = selected()
+        if r:
+            settings.recipients.remove(r)
+            log("받는 사람 삭제: %s" % r["name"])
+            state["sel"] = None
+            save_and_refresh()
+            rebuild_grid()
+
+    def toggle_recipient():
+        r = selected()
+        if r:
+            r["enabled"] = not r["enabled"]
+            log("'%s' 받기 %s" % (r["name"], "켜짐" if r["enabled"] else "꺼짐"))
+            save_and_refresh()
+
+    tk.Button(rbtns, text="추가", command=add_recipient).pack(side="left")
+    tk.Button(rbtns, text="삭제", command=remove_recipient).pack(side="left", padx=4)
+    tk.Button(rbtns, text="받기 켜기/끄기", command=toggle_recipient).pack(side="left")
+
+    def refresh_button():
+        if engine.enabled:
+            btn.config(text="전송 ON   (누르면 OFF)", bg="#2e7d32", fg="white", activebackground="#1b5e20")
+        else:
+            btn.config(text="전송 OFF   (누르면 ON)", bg="#757575", fg="white", activebackground="#616161")
+
+    def toggle():
+        engine.set_enabled(not engine.enabled)
+        refresh_button()
+
+    btn.config(command=toggle)
+    refresh_button()
+    log("시작 — 전송은 OFF로 시작합니다. 종목마스터 국고채 %d종목" % len(state["codes"]))
+    if not is_admin():
+        log("[경고] 관리자 권한이 아님 — ON이 거부됩니다(감지·로그는 됨)")
+
+    def tick():
+        try:
+            engine.poll()
+        except Exception as e:
+            log("[오류] %s" % e)
+        state["tick"] += 1
+        if state["tick"] % 7 == 0:
+            refresh_rlist()
+            try:
+                m = os.path.getmtime(MASTER_PATH)
+                if m != state["master_mtime"]:
+                    state["master_mtime"], state["codes"] = m, load_master_codes()
+                    log("종목마스터 갱신 감지 — 국고채 %d종목으로 다시 읽음" % len(state["codes"]))
+                    rebuild_grid()
+            except OSError:
+                pass
+        s = engine.stats
+        stats_var.set("인식 %d · 전송 %d · 보류 %d · 받을 사람 없음 %d" % (s["detected"], s["sent"], s["held"], s["noone"]))
+        root.after(POLL_MS, tick)
+
+    if settings.recipients:
+        state["sel"] = settings.recipients[0]["name"]
+    refresh_rlist()
+    rebuild_grid()
+    root.after(10, tick)
+    if smoke_seconds:
+        root.after(int(smoke_seconds * 1000), root.destroy)
+    root.mainloop()
+
+
+# ════════════════════════════════════════════════════════════════════
+#  개발용: 자체 테스트 / replay
+# ════════════════════════════════════════════════════════════════════
+SELFTEST_CASES = [
+    ("26-8 625- 20억", ["26-8 625- 20억"]), ("26-8 625 팔자 30억", ["26-8 625- 30억"]),
+    ("19-4 895- 40", ["19-4 895- 40억"]), ("21-11 165- 30 동", ["21-11 165- 30억"]),
+    ("22-11 545 팔자 2억 (언더 2.2)", ["22-11 545- 2억"]),
+    ("26-8 625/63셋 팔자 30억", ["26-8 625 63세트- 30억"]), ("26-8 625 63 셋팔자 50억", ["26-8 625 63세트- 50억"]),
+    ("26-7 765 77-", ["26-7 765 77세트-"]), ("26-8 625/63- 10", ["26-8 625 63세트- 10억"]),
+    ("21-2 645 65+ 30", ["21-2 645 65세트+ 30억"]), ("26-5 61 615 세트팔자", ["26-5 61 615세트-"]),
+    ("25-10 80 805+", ["25-10 80 805세트+"]), ("25-10 795 100 사자", []),
+    ("26-8 625+ 26-5 61+", ["26-8 625+", "26-5 61+"]),
+    ("통당 775 팔고 구통 76 사자", ["통당 775- 구통 76+ 교체"]), ("통당 775- 구통 76+ 교체", ["통당 775- 구통 76+ 교체"]),
+    ("구구통 685+", ["구구통 685+"]), ("삼통 70- 30억", ["삼통 70- 30억"]), ("구삼통 72 725세트-", ["구삼통 72 725세트-"]),
+    ("23-10 +2원팔자", ["23-10 +2원 팔자"]), ("16-8 +1.5원 팔자", ["16-8 +1.5원 팔자"]),
+    ("26-8 팔고 26-2 사는 교체 -0.5 자툴", ["26-8 팔고 26-2 사는 교체 -0.5 자툴"]),
+    ("26-2 매도 & 26-8 매수 교체 10억", ["26-2 매도 & 26-8 매수 교체 10억"]),
+    ("26-8 625- 자툴 ㅎㅈ", ["26-8 625 거래"]), ("26-8 625+ 30ㅎㅈ", ["26-8 625 거래"]),
+    ("625+ ㅎㅈ", []), ("ㅎㅈ", []),
+    ("27.6.25(금) 대한항공107-2(A/positive) 팔자 민:4.127 (끝0.25) -7원 4.21",
+     ["27.6.25(금) 대한항공107-2(A/positive) 팔자 민:4.127 (끝0.25) -7원 4.21"]),
+    ("28.2.5(토)산금(민3.888%/끝.74원)-1원팔자 3.900%", ["28.2.5(토)산금(민3.888%/끝.74원)-1원팔자 3.900%"]),
+    ("10/1 큐브반포제오차 (삼성물산 공모ABS) 800억 3.45 매도", ["10/1 큐브반포제오차 (삼성물산 공모ABS) 800억 3.45 매도"]),
+    ("28.2.10(목) 신한카드2162 (민4.023 끝.23 AA+) 언더 2 팔거나 교체 가능",
+     ["28.2.10(목) 신한카드2162 (민4.023 끝.23 AA+) 언더 2 팔거나 교체 가능"]),
+    ("27.4.23(금) 하나카드259-3 (민3.94 / .57 AA0) +2원(3.899)-", ["27.4.23(금) 하나카드259-3 (민3.94 / .57 AA0) +2원(3.899)-"]),
+    ("28 05 12 우리카드(민 4.076, 평일 0.5)...민-1팔자", ["28 05 12 우리카드(민 4.076, 평일 0.5)...민-1팔자"]),
+    ("국주 24-09 24-10 24-11 사자", []), ("잔존만기 1년 저쿠폰 사자", []), ("25-3 40억 팔자", []),
+    ("26-8 매도 있으실까요?", []), ("3년 카드캐 사자", []), ("신종사자 (aa-이상 ,50억 이상)", []),
+    (".  3선 715/795/105 이론가 103.14 저평1틱  10선 320/355 이론가 105.29", []),
+]
+
+RULE_CASES = [
+    ("카드, 캐피탈", "발행사: 카드·캐피탈"),
+    ("28년 3월 만기 카드채", "발행사: 카드 · 만기: 2028.03"),
+    ("27.1~28.6 캐피탈 AA- 이상", "발행사: 캐피탈 · 만기: 2027.01~2028.06 · 등급: AA- 이상"),
+    ("A+ 카드", "발행사: 카드 · 등급: A+"),
+    ("카드 AA-, A+", "발행사: 카드 · 등급: AA-, A+"),
+    ("2028-03 캐피탈", "발행사: 캐피탈 · 만기: 2028.03"),
+    ("28년 은행채", "발행사: 은행 · 만기: 2028.01~2028.12"),
+    ("A 이하", "등급: A 이하"),
+]
+
+
+def run_selftest():
+    bad = 0
+    for msg, exp in SELFTEST_CASES:
+        got = [i["text"] for i in classify(msg)]
+        if got != exp:
+            bad += 1
+            print("FAIL classify", repr(msg), "got", got, "expected", exp)
+    lines = ["딜러A (15:15:54) : ", "26.10.31(토) KB지주49-2 (민3.212 .30/AAA) 팔자 +0.5원 3.198% [OO증권 00-0000-0000]",
+             "누군가님이 입장하셨습니다.", "bgc 딜러B (15:16:17) : 23-6 매수호가 잇나요  (bgc 0000-0000)",
+             "딜러C (15:16:15) : 통당 77+ 추가 [OO증권 0000-0000]",
+             "딜러D (15:29:34) : 철도공사286(31.8.4, 월) 팔자(민 3.906%, 0.83원)  <OO증권 0000-0000>"]
+    got = [(m["sender"], [i["text"] for i in classify(m["body"])]) for m in group_messages(lines)]
+    exp = [("딜러A", ["26.10.31(토) KB지주49-2 (민3.212 .30/AAA) 팔자 +0.5원 3.198%"]), ("bgc 딜러B", []),
+           ("딜러C", ["통당 77+"]), ("딜러D", ["철도공사286(31.8.4, 월) 팔자(민 3.906%, 0.83원)"])]
+    if got != exp:
+        bad += 1
+        print("FAIL grouping/signature", got)
+    for text, exp_desc in RULE_CASES:
+        rule = parse_rule(text)
+        d = describe_rule(rule) if rule else None
+        if d != exp_desc:
+            bad += 1
+            print("FAIL parse_rule", repr(text), "got", d, "expected", exp_desc)
+    attrs = [(m, corp_attrs(m)) for m in ["신한캐피탈522-2(28.10.20(금) 민4.129,AA-) 팔자",
+                                            "28 05 12 우리카드(민 4.076)...민-1팔자", "29.10.5(금) 하나카드 (민4.098 / .85) 팔자",
+                                            "27.6.25(금) 대한항공107-2(A/positive) 팔자", "28.6.5 지에스리테일36-2(월 민4.023..16 aa) 팔자",
+                                            "27.5.14(금) 중금채(~AG81) (민평 3.854%) 팔자"]]
+    exp_attrs = [((2028, 10), "AA-"), ((2028, 5), None), ((2029, 10), None), ((2027, 6), "A"), ((2028, 6), "AA"),
+                 ((2027, 5), None)]
+    for (m, a), (eym, er) in zip(attrs, exp_attrs):
+        if (a["ym"], a["rating"]) != (eym, er):
+            bad += 1
+            print("FAIL corp_attrs", repr(m), a)
+    card = classify("28.3.20(월) 신한카드2200 (민4.0, AA+) 팔자")[0]
+    cap = classify("28.3.20(월) 우리금융캐피탈503-2 (민4.1) 팔자")[0]
+    r = {"enabled": True, "bonds": ["26-8"], "corp_all": False, "corp_unrated": False,
+         "corp_rules": [parse_rule("28년 3월 만기 카드채 AA- 이상")]}
+    checks = [recipient_wants(r, classify("26-8 625- 20억")[0]), not recipient_wants(r, classify("26-5 61-")[0]),
+              recipient_wants(r, classify("통당 775 팔고 26-8 63 사자")[0]),
+              recipient_wants(r, card), not recipient_wants(r, cap),
+              not recipient_wants(r, classify("28.4.20(월) 신한카드2200 (민4.0, AA+) 팔자")[0]),
+              not recipient_wants(r, classify("28.3.20(월) 신한카드2200 (민4.0, A+) 팔자")[0]),
+              not recipient_wants(r, classify("28.3.20(월) 신한카드2200 (민4.0) 팔자")[0]),
+              recipient_wants(dict(r, corp_unrated=True), classify("28.3.20(월) 신한카드2200 (민4.0) 팔자")[0]),
+              recipient_wants(dict(r, corp_rules=[], corp_all=True), cap),
+              not recipient_wants(dict(r, enabled=False), classify("26-8 625- 20억")[0]),
+              source_takes("국고", classify("26-8 625- 20억")[0]) and not source_takes("국고", cap)
+              and source_takes("회사채", cap) and not source_takes("회사채", classify("26-8 625- 20억")[0])]
+    if not all(checks):
+        bad += 1
+        print("FAIL routing", checks)
+    # 입력창이 늦게 채워지는 상황(2026-12-14 실사용 버그) 시뮬레이션
+    g = globals()
+    orig = g["get_text"]
+    try:
+        seq = iter(["", "2", "26-3", "26-3 65"])
+        g["get_text"] = lambda h: next(seq, "26-3 65+")
+        slow_ok = wait_for_text(0, "26-3 65+", timeout=1)[0]
+        seq2 = iter(["", "2", "27"])
+        g["get_text"] = lambda h: next(seq2, "27")
+        t = time.time()
+        wrong_ok = wait_for_text(0, "26-3 65+", timeout=1)[0]
+        fail_fast = time.time() - t < 0.5
+    finally:
+        g["get_text"] = orig
+    if not (slow_ok and not wrong_ok and fail_fast):
+        bad += 1
+        print("FAIL wait_for_text", slow_ok, wrong_ok, fail_fast)
+    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text, failures: %d"
+          % (len(SELFTEST_CASES), len(RULE_CASES), bad))
+    return bad == 0
+
+
+def run_replay(n_lines):
+    def log(msg):
+        line = "[%s] %s" % (ts(), msg)
+        print(line, flush=True)
+        write_log_file(line)
+
+    settings = Settings()
+    settings.load(log)
+    eng = Engine(settings, log, can_send=False)
+    for src in settings.sources:
+        h = find_chat_window(src["room"])
+        if not h:
+            log("'%s' 창이 열려 있지 않음" % src["room"])
+            continue
+        lines = get_text(find_history_control(h)).split("\r\n")[-n_lines:]
+        log("[replay] %s(%s) 최근 %d줄 (전송 안 함)" % (src["room"], src["take"], len(lines)))
+        eng.handle_lines(lines, src["take"], replay=True)
+    log("[replay 결과] 인식 %(detected)d건 / 받을 사람 없음 %(noone)d건" % eng.stats)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--replay", type=int, metavar="N")
+    ap.add_argument("--no-elevate", action="store_true")
+    ap.add_argument("--gui-smoke", type=float, metavar="S")
+    args = ap.parse_args()
+
+    if args.selftest:
+        sys.exit(0 if run_selftest() else 1)
+    if args.replay:
+        run_replay(args.replay)
+        return
+    if not is_admin() and not args.no_elevate:
+        if relaunch_as_admin(sys.argv[1:]):
+            return
+        message_box("관리자 권한으로 실행하지 못했습니다(취소됨).\n이대로 열면 감지·로그만 되고 전송은 안 됩니다.")
+    if not ensure_single_instance():
+        message_box("호가 전달기가 이미 실행 중입니다.\n중복 전송을 막기 위해 새로 띄우지 않습니다.")
+        return
+    try:
+        from pywinauto.timings import Timings
+        Timings.fast()
+    except ImportError:
+        message_box("pywinauto가 설치되어 있지 않습니다.\n명령창에서: python -m pip install pywinauto pywin32")
+        return
+    run_gui(smoke_seconds=args.gui_smoke)
+
+
+if __name__ == "__main__":
+    main()

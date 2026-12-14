@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 kbond_watcher.log
 kbond_forwarder.log
+# 받는 사람(거래 상대) 이름이 들어가는 설정 — 공개 저장소라 올리지 않음
+kbond_forwarder_settings.json
+kbond_forwarder_settings.json.tmp
