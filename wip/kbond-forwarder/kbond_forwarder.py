@@ -348,6 +348,11 @@ class Forwarder:
     def poll(self):
         if self.bonds.refresh():
             self.log("전달 대상 목록: %s" % self.bonds.describe())
+            if self.bonds.keywords:
+                # 국고채 코드/별칭이 아닌 줄은 회사채 단어로만 쓰임 — 종목 별칭을 넣었는데 모르는 별칭이면 여기서 드러남
+                self.log("[알림] 다음은 국고채 종목으로 인식 안 되어 '회사채 단어'로만 처리됩니다: %s "
+                         "(국고채 별칭이면 kbond_common.py의 BOND_ALIASES에 추가 필요)"
+                         % ", ".join(sorted(self.bonds.keywords)))
 
         if self.src_hwnd is None or not win32gui.IsWindow(self.src_hwnd):
             now = time.time()
