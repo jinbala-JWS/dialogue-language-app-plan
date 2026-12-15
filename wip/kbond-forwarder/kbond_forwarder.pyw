@@ -803,13 +803,26 @@ class Engine:
                     self._bg_mode[name] = True
                     self._record_sent(name, text, t0, "백그라운드")
                     return
+                leftover = _collapse(get_text(c))
+                if mode is True:
+                    # 전에 백그라운드로 잘 되던 창 — 그 순간 사용자가 그 입력창에 직접 치고 있었을 가능성이 큼.
+                    # 2026-12-15 실사용: 이 한 번의 실패로 Test 방을 키 입력 방식으로 영구 전환해서, 오히려 사용자
+                    # 타이핑과 섞이는 방식으로 넘어갔음('ㅓ26-5 1ㄹ-ㄹ'). → 방식은 유지하고 이번 건만 보류.
+                    if leftover == text:  # 남은 게 우리 문구일 때만 지움(사용자가 치던 글은 안 건드림)
+                        set_text(c, "")
+                    self.hold(name, text, "이번엔 확인이 안 됨(그 순간 입력창에 직접 치고 계셨던 듯) — 이번 건만 건너뜀, "
+                                          "백그라운드 방식은 그대로")
+                    return
                 self._bg_mode[name] = False
                 self.log("[방식] '%s': 백그라운드 입력이 안 됨 — 이 창은 키 입력 방식으로 보냅니다" % name)
-                if get_text_length(c) > 0:  # 백그라운드 시도 흔적 정리
+                if leftover == text:  # 백그라운드 시도 흔적 정리
                     set_text(c, "")
                     if not wait_until_empty(c, 0.5):
                         self.hold(name, text, "백그라운드 시도 후 입력창이 안 비워짐 — 그 창 입력칸을 직접 확인해주세요")
                         return
+                elif leftover:
+                    self.hold(name, text, "입력창에 다른 글이 있음(직접 치고 계신 듯) — 이번 건 건너뜀")
+                    return
             self._send_typing(name, c, text, t0)
         except Exception as e:
             self.hold(name, text, "전송 실패: %s (화면 잠금 중이면 잠금 해제 후 들어오는 호가부터 다시 보냄)" % e)
@@ -1327,6 +1340,29 @@ def run_selftest():
     if not (bg_ok and bg_enter_fail and bg_settext_fail):
         bad += 1
         print("FAIL background send", bg_ok, bg_enter_fail, bg_settext_fail)
+
+    # 2026-12-15 회귀: 전에 백그라운드로 되던 창이 한 번 실패(사용자가 그 순간 직접 입력) → 방식 유지, 그 건만 보류,
+    # 키 입력으로 넘어가지 않음, 사용자 글은 안 지움
+    eng2 = Engine(Settings(path=os.devnull), lambda m: None, can_send=False)
+    eng2._bg_mode["[채권] Test"] = True
+    eng2._compose_for = lambda name: 1
+    typed_calls = []
+    eng2._send_typing = lambda *a: typed_calls.append(a)
+    box2 = {"t": ""}
+    saved = {k: g[k] for k in ("set_text", "get_text", "get_text_length", "post_enter", "find_chat_window_kind")}
+    try:
+        g["find_chat_window_kind"] = lambda t: (1, "방")
+        g["get_text"] = lambda h: box2["t"]
+        g["get_text_length"] = lambda h: len(box2["t"])
+        g["set_text"] = lambda h, t: box2.__setitem__("t", t + "ㅓ" if t else "")  # 사용자 키가 끼어든 상황
+        g["post_enter"] = lambda h: None
+        eng2.send("[채권] Test", "26-5 61-")
+    finally:
+        g.update(saved)
+    if not (eng2._bg_mode["[채권] Test"] is True and not typed_calls and eng2.stats["held"] == 1
+            and box2["t"] == "26-5 61-ㅓ"):
+        bad += 1
+        print("FAIL transient background failure", eng2._bg_mode, typed_calls, eng2.stats, box2)
     print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송, failures: %d"
           % (len(SELFTEST_CASES), len(RULE_CASES), bad))
     return bad == 0
