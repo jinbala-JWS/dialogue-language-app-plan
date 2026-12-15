@@ -63,8 +63,9 @@ DEDUP_SEC = 60
 # 1분에 이보다 많이 보내려 하면 전송을 스스로 OFF (설정 max_sends_per_min으로 조정)
 MAX_SENDS_PER_MIN = 30
 # 2026-12-14 사고: '1:N 대화' 창을 받는 사람으로 추가 → 1:N에 체크된 ~12명에게 5건씩 실제로 나감.
-# 사용자 결정은 "사람별 1:1 창으로 보내기"였으므로 1:N 창은 받는 사람으로 쓸 수 없게 막음.
-BLOCKED_KINDS = {"1:N"}
+# 그 뒤 1:N 창을 막았다가, 2026-12-15 사용자가 직접 요청해서 다시 허용. 대신 추가할 때 확인창(기본값 '아니오')을
+# 거치고, 같은 이름의 창이 여러 개 열려 있으면(1:N 창 두 개가 모두 '1:N 대화' 등) 어느 쪽인지 모르므로 보내지 않음.
+BLOCKED_KINDS = set()
 MAX_KEEP_CHARS = 20000
 REATTACH_EVERY_SEC = 5
 CHAT_CLASSES = {"TfrmDccChat": "1:1", "TfrmDetach": "방", "TfrmMultiChat": "1:N"}
@@ -197,6 +198,10 @@ def find_chat_window_kind(title):
     return next(((h, k) for h, t, k in list_chat_windows() if t == title), (None, None))
 
 
+def count_chat_windows(title):
+    return sum(1 for _, t, _ in list_chat_windows() if t == title)
+
+
 def _visible_children(hwnd, classes):
     wg = _win32gui()
     kids = []
@@ -248,6 +253,35 @@ def load_master(path=MASTER_PATH):
         return {"ktb": [], "msb": []}
     return {"ktb": sorted(ktb, key=lambda c: tuple(int(x) for x in c.split("-"))),
             "msb": [label for _, label in sorted(msb)]}
+
+
+_KTB_TOKEN_RE = re.compile(r"^(\d{2})-0*(\d{1,2})$")
+_MSB_TOKEN_RE = re.compile(r"^(?:통안)?(\d{2})[.\-/](\d{1,2})[.\-/](\d{1,2})(?:통안?)?$")
+
+
+def resolve_bond_tokens(text, universe):
+    """종목 입력칸(2026-12-15 사용자: "26-5 이렇게 치면 26-5 종목 체크") -> (찾은 종목, 못 찾은 입력).
+    공백·쉼표로 여러 개: '26-5 25-10 통당 27.7.2통'. '26-05', '27.7.2', '통안 27.7.2'도 받음."""
+    uni = set(universe)
+    text = re.sub(r"통안\s+(?=\d)", "통안", text)  # '통안 27.7.2' -> 한 덩어리
+    found, unknown = [], []
+    for tok in re.split(r"[\s,;]+", text.strip()):
+        if not tok:
+            continue
+        cand = tok
+        m = _KTB_TOKEN_RE.match(tok)
+        if m:
+            cand = "%s-%d" % (m.group(1), int(m.group(2)))
+        else:
+            m = _MSB_TOKEN_RE.match(tok)
+            if m:
+                cand = msb_label(*m.groups())
+        if cand in uni:
+            if cand not in found:
+                found.append(cand)
+        else:
+            unknown.append(tok)
+    return found, unknown
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -550,10 +584,6 @@ class Settings:
         if "source_room" in self.data:  # v0.3 설정 -> 감시 방 여러 개로
             self.data.pop("source_room")
             self.data["sources"] = [dict(s) for s in DEFAULT_SOURCES]
-        blocked = [r["name"] for r in self.data["recipients"] if r.get("name") == "1:N 대화"]
-        if blocked:
-            self.data["recipients"] = [r for r in self.data["recipients"] if r.get("name") != "1:N 대화"]
-            log("[안전] '1:N 대화'를 받는 사람에서 뺐습니다 — 1:N은 체크된 모든 사람에게 한 번에 나가서 사용 불가")
         for r in self.data["recipients"]:
             r.setdefault("enabled", True)
             r.setdefault("bonds", [])
@@ -785,7 +815,10 @@ class Engine:
         try:
             _, kind = find_chat_window_kind(name)
             if kind in BLOCKED_KINDS:
-                self.hold(name, text, "1:N 창은 체크된 모든 사람에게 한 번에 나가서 보내지 않음")
+                self.hold(name, text, "이 종류(%s) 창에는 보내지 않음" % kind)
+                return
+            if count_chat_windows(name) > 1:
+                self.hold(name, text, "같은 이름의 창이 여러 개 열려 있어 어느 쪽인지 모름 — 하나만 남겨두세요")
                 return
             c = self._compose_for(name)
             if not c:
@@ -822,6 +855,11 @@ class Engine:
                         return
                 elif leftover:
                     self.hold(name, text, "입력창에 다른 글이 있음(직접 치고 계신 듯) — 이번 건 건너뜀")
+                    return
+                if kind == "1:N":
+                    # 1:N은 여러 명에게 나가므로, Enter가 늦게 처리돼 이미 나갔을 가능성이 조금이라도 있으면
+                    # 같은 건을 키 입력으로 다시 보내지 않음(중복 방지). 다음 건부터 키 입력 방식.
+                    self.hold(name, text, "1:N 첫 백그라운드 확인 실패 — 중복 방지로 이번 건은 건너뜀, 다음 건부터 키 입력")
                     return
             self._send_typing(name, c, text, t0)
         except Exception as e:
@@ -1041,6 +1079,43 @@ def run_gui(smoke_seconds=None):
     tk.Button(allf, text="전체 선택", command=lambda: set_all(True)).pack(side="left")
     tk.Button(allf, text="전체 해제", command=lambda: set_all(False)).pack(side="left", padx=4)
 
+    # 종목 입력칸: '26-5' 치고 Enter -> 체크 (여러 개는 띄어서: 26-5 25-10 통당 27.7.2통)
+    bond_var = tk.StringVar()
+    tk.Label(allf, text="   종목 입력:").pack(side="left")
+    bond_entry = tk.Entry(allf, textvariable=bond_var, width=24, font=("맑은 고딕", 10))
+    bond_entry.pack(side="left")
+
+    def apply_bond_entry(on):
+        r = selected()
+        if not r:
+            log("[종목 입력] 먼저 왼쪽에서 받는 사람을 고르세요")
+            return
+        found, unknown = resolve_bond_tokens(bond_var.get(), universe())
+        changed = []
+        for b in found:
+            if on and b not in r["bonds"]:
+                r["bonds"].append(b)
+                changed.append(b)
+            elif not on and b in r["bonds"]:
+                r["bonds"].remove(b)
+                changed.append(b)
+        if changed:
+            save_and_refresh()
+            rebuild_grid()
+        msg = "[종목 입력] '%s' %s: %s" % (r["name"], "체크" if on else "해제", ", ".join(changed) if changed else "바뀐 것 없음")
+        already = [b for b in found if b not in changed]
+        if already:
+            msg += " / 이미 %s: %s" % ("체크됨" if on else "해제됨", ", ".join(already))
+        if unknown:
+            msg += " / 목록에 없음(만기됐거나 오타): %s" % ", ".join(unknown)
+        log(msg)
+        if not unknown:
+            bond_var.set("")
+
+    tk.Button(allf, text="체크", command=lambda: apply_bond_entry(True)).pack(side="left", padx=(4, 0))
+    tk.Button(allf, text="해제", command=lambda: apply_bond_entry(False)).pack(side="left", padx=4)
+    bond_entry.bind("<Return>", lambda e: apply_bond_entry(True))
+
     def on_corp_flags():
         r = selected()
         if r:
@@ -1081,16 +1156,16 @@ def run_gui(smoke_seconds=None):
 
     def add_recipient():
         existing = {r["name"] for r in settings.recipients}
-        cands = sorted([(kind, t) for _, t, kind in list_chat_windows()
-                        if t not in settings.source_rooms and t not in existing and kind not in BLOCKED_KINDS],
-                       key=lambda x: (x[0] != "1:1", x[1]))
+        cands = sorted({(kind, t) for _, t, kind in list_chat_windows()
+                        if t not in settings.source_rooms and t not in existing and kind not in BLOCKED_KINDS},
+                       key=lambda x: ({"1:1": 0, "1:N": 1}.get(x[0], 2), x[1]))
         if not cands:
             log("[추가] 추가할 수 있는 창이 없음 — 보낼 사람과의 1:1 창을 먼저 열어주세요")
             return
         dlg = tk.Toplevel(root)
         dlg.title("받는 사람 추가 — 지금 열려 있는 케이본드 창")
         dlg.geometry("360x420")
-        tk.Label(dlg, text="보낼 대상을 고르세요(여러 개 선택 가능)\n※ 1:N 창은 여러 명에게 한 번에 나가서 목록에서 뺐습니다",
+        tk.Label(dlg, text="보낼 대상을 고르세요(여러 개 선택 가능)\n※ 1:N·방은 여러 명에게 나가서 추가할 때 한 번 더 묻습니다",
                  justify="left").pack(anchor="w", padx=8, pady=4)
         lb = tk.Listbox(dlg, selectmode="extended", font=("맑은 고딕", 10))
         lb.pack(fill="both", expand=True, padx=8)
@@ -1104,6 +1179,13 @@ def run_gui(smoke_seconds=None):
                 if kind == "방" and not messagebox.askyesno(
                         "여러 명이 있는 방", "'%s'는 여러 명이 있는 방입니다.\n여기로 보내면 방에 있는 모든 사람이 봅니다.\n\n"
                                          "그래도 받는 사람으로 추가할까요?" % t, parent=dlg):
+                    continue
+                if kind == "1:N" and not messagebox.askyesno(
+                        "1:N 창", "'%s'는 1:N 창입니다.\n여기로 보내면 이 1:N 창에 체크된 모든 사람에게 "
+                                  "각자의 1:1 메시지로 한꺼번에 나갑니다.\n"
+                                  "1:N 창에서 받는 사람 체크를 바꾸면 보내는 대상도 그대로 바뀝니다.\n"
+                                  "(같은 이름의 창이 두 개 이상 열려 있으면 보내지 않고 건너뜁니다)\n\n"
+                                  "그래도 받는 사람으로 추가할까요?" % t, parent=dlg, default=messagebox.NO):
                     continue
                 settings.recipients.append({"name": t, "enabled": True, "bonds": [], "corp_all": False,
                                             "corp_unrated": False, "corp_rules": []})
@@ -1349,9 +1431,11 @@ def run_selftest():
     typed_calls = []
     eng2._send_typing = lambda *a: typed_calls.append(a)
     box2 = {"t": ""}
-    saved = {k: g[k] for k in ("set_text", "get_text", "get_text_length", "post_enter", "find_chat_window_kind")}
+    saved = {k: g[k] for k in ("set_text", "get_text", "get_text_length", "post_enter", "find_chat_window_kind",
+                               "count_chat_windows")}
     try:
         g["find_chat_window_kind"] = lambda t: (1, "방")
+        g["count_chat_windows"] = lambda t: 1
         g["get_text"] = lambda h: box2["t"]
         g["get_text_length"] = lambda h: len(box2["t"])
         g["set_text"] = lambda h, t: box2.__setitem__("t", t + "ㅓ" if t else "")  # 사용자 키가 끼어든 상황
@@ -1363,7 +1447,43 @@ def run_selftest():
             and box2["t"] == "26-5 61-ㅓ"):
         bad += 1
         print("FAIL transient background failure", eng2._bg_mode, typed_calls, eng2.stats, box2)
-    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송, failures: %d"
+
+    # 종목 입력칸(2026-12-15)
+    uni = ["통당", "구통", "27.7.2통", "28.3.3통", "26-5", "25-10", "24-13"]
+    for inp, exp in [("26-5", (["26-5"], [])),
+                     ("26-05, 25-10  통당", (["26-5", "25-10", "통당"], [])),
+                     ("27.7.2 통안 28.3.3 27.7.2통", (["27.7.2통", "28.3.3통"], [])),
+                     ("99-1 26-5", (["26-5"], ["99-1"])),
+                     ("", ([], []))]:
+        got = resolve_bond_tokens(inp, uni)
+        if got != exp:
+            bad += 1
+            print("FAIL resolve_bond_tokens", repr(inp), got, exp)
+
+    # 1:N 허용(2026-12-15): 같은 이름 창 2개면 보류 / 첫 백그라운드 확인 실패 시 그 건은 키 입력으로 다시 안 보냄
+    for n_windows, bg_works in [(2, True), (1, False)]:
+        eng3 = Engine(Settings(path=os.devnull), lambda m: None, can_send=False)
+        eng3._compose_for = lambda name: 1
+        typed3, box3 = [], {"t": ""}
+        eng3._send_typing = lambda *a: typed3.append(a)
+        saved = {k: g[k] for k in ("set_text", "get_text", "get_text_length", "post_enter",
+                                   "find_chat_window_kind", "count_chat_windows")}
+        try:
+            g["find_chat_window_kind"] = lambda t: (1, "1:N")
+            g["count_chat_windows"] = lambda t, n=n_windows: n
+            g["get_text"] = lambda h: box3["t"]
+            g["get_text_length"] = lambda h: len(box3["t"])
+            g["set_text"] = lambda h, t: box3.__setitem__("t", t)
+            g["post_enter"] = (lambda h: box3.__setitem__("t", "")) if bg_works else (lambda h: None)
+            eng3.send("1:N 대화", "26-5 61-")
+        finally:
+            g.update(saved)
+        ok = (eng3.stats["held"] == 1 and not typed3 and box3["t"] == ""
+              and (n_windows == 2 or eng3._bg_mode.get("1:N 대화") is False))
+        if not ok:
+            bad += 1
+            print("FAIL 1:N guard", n_windows, bg_works, eng3.stats, typed3, box3, eng3._bg_mode)
+    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송 + 종목입력 + 1:N, failures: %d"
           % (len(SELFTEST_CASES), len(RULE_CASES), bad))
     return bad == 0
 
