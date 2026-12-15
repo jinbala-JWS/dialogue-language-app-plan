@@ -34,6 +34,7 @@
 안전장치: 감시 방에는 절대 안 보냄 / 중복 실행 차단 / 같은 사람에게 같은 내용은 60초 내 1번 /
 입력창에 쓰던 글 있으면 보류 / Enter 전에 입력창을 다시 읽어 확인 / type_keys 특수문자 이스케이프 /
 화면 잠금 중 실패는 보류로 기록.
+전송 뒤 케이본드가 커서를 그 창으로 가져가면 원래 치던 자리로 되돌림(설정 restore_focus=false로 끔).
 
 개발용(콘솔): python kbond_forwarder.pyw --selftest | --replay 300 | --gui-smoke 3 --no-elevate
 """
@@ -45,6 +46,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from ctypes import wintypes
 
@@ -167,6 +169,159 @@ def get_focused_hwnd():
     if not user32.GetGUIThreadInfo(user32.GetWindowThreadProcessId(fg, None), ctypes.byref(info)):
         return None
     return int(info.hwndFocus) if info.hwndFocus else None
+
+
+# ── 전송 뒤 커서 되돌리기 ──
+# 2026-12-15 실측: 백그라운드로 보내도 케이본드가 전송 처리를 마치고(로그 0.2~0.4초 뒤) 스스로 그 창을 앞으로 띄우고
+# 입력창에 커서를 둠 -> 사용자가 다른 창에 치던 글이 끊김. 케이본드 내부 동작이라 막지는 못하고, 옮겨간 즉시 되돌림.
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.WindowFromPoint.restype = wintypes.HWND
+user32.WindowFromPoint.argtypes = [wintypes.POINT]
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetFocus.restype = wintypes.HWND
+user32.SetFocus.argtypes = [wintypes.HWND]
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsHungAppWindow.argtypes = [wintypes.HWND]
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+# 작업표시줄·Alt+Tab 화면 등: 여기 있다가 창이 바뀌면 사용자가 직접 옮긴 것
+_SHELL_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "XamlExplorerHostIslandWindow", "MultitaskingViewFrame",
+                  "TaskListThumbnailWnd", "ForegroundStaging"}
+
+
+def root_of(hwnd):
+    return (user32.GetAncestor(hwnd, 2) or None) if hwnd else None
+
+
+def get_user_place():
+    """지금 사용자가 있는 곳 -> (맨 앞 창, 커서가 있는 칸 또는 None)"""
+    fg = root_of(user32.GetForegroundWindow())
+    f = get_focused_hwnd()
+    return (fg, f if f and root_of(f) == fg else None)
+
+
+def is_shell_window(hwnd):
+    buf = ctypes.create_unicode_buffer(64)
+    user32.GetClassNameW(hwnd, buf, 64)
+    return buf.value in _SHELL_CLASSES
+
+
+def user_switch_target():
+    """방금 사용자가 마우스로 누른 창. Alt+Tab 중이면 "any", 아무것도 아니면 None."""
+    if any([user32.GetAsyncKeyState(k) for k in (0x01, 0x02)]):  # 왼쪽/오른쪽 버튼(직전 확인 뒤로 눌린 적 포함)
+        pt = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        return root_of(user32.WindowFromPoint(pt))
+    if user32.GetAsyncKeyState(0xA4) & 0x8000 and user32.GetAsyncKeyState(0x09):
+        return "any"
+    return None
+
+
+def restore_place(place):
+    """(창, 칸)으로 커서를 되돌림. 성공하면 True."""
+    home, focus = place
+    if not user32.IsWindow(home) or user32.IsIconic(home):
+        return False
+    fg = user32.GetForegroundWindow()
+    if not fg or user32.IsHungAppWindow(fg) or user32.IsHungAppWindow(home):
+        return False
+    me = kernel32.GetCurrentThreadId()
+    fg_tid = user32.GetWindowThreadProcessId(fg, None)
+    attached = fg_tid != me and user32.AttachThreadInput(me, fg_tid, True)
+    try:
+        user32.SetForegroundWindow(home)
+        # 케이본드 안의 다른 대화창이었으면 치던 칸까지 되돌림. 다른 프로그램은 자기 커서 자리를 스스로 기억함.
+        if focus and user32.GetWindowThreadProcessId(home, None) == fg_tid and user32.IsWindow(focus):
+            user32.SetFocus(focus)
+    finally:
+        if attached:
+            user32.AttachThreadInput(me, fg_tid, False)
+    return root_of(user32.GetForegroundWindow()) == home
+
+
+class FocusGuard:
+    """보낸 창으로 커서가 저절로 옮겨가면 원래 자리로 되돌림. 사용자가 직접 그 창을 누르거나 Alt+Tab으로 간 건 그대로 둠."""
+    WATCH_SEC = 1.2
+    MAX_RESTORES = 6
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._thread = None
+        self._targets = {}  # 보낸 창 -> 감시 끝나는 시각
+        self._home = None
+        self._restores = 0
+        self._switch = (None, 0.0)
+        self._msgs = []
+
+    def capture(self):
+        """보내기 직전 사용자의 자리. 앞 전송이 커서를 막 가져간 참이면 그 전의 자리를 씀."""
+        place = get_user_place()
+        with self._lock:
+            if self._targets and self._home and place[0] in self._targets and place[0] != self._home[0]:
+                return self._home
+        return place
+
+    def watch(self, compose, place, start_thread=True):
+        target = root_of(compose)
+        if not target or not place[0]:
+            return
+        with self._lock:
+            user_switch_target()  # 이전에 눌린 기록 비우기(키 입력 방식의 자동 클릭 포함)
+            self._targets[target] = time.time() + self.WATCH_SEC
+            self._home = place
+            self._restores = 0
+            if start_thread and (self._thread is None or not self._thread.is_alive()):
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+
+    def _run(self):
+        while True:
+            with self._lock:
+                try:
+                    alive = self.step()
+                except Exception as e:
+                    self._msgs.append("[커서] 되돌리기 오류: %s" % e)
+                    self._targets, alive = {}, False
+                if not alive:
+                    self._thread = None
+                    return
+            time.sleep(0.003)
+
+    def step(self):
+        now = time.time()
+        self._targets = {h: t for h, t in self._targets.items() if t > now}
+        if not self._targets:
+            return False
+        place = get_user_place()
+        sw = user_switch_target()
+        if sw:
+            self._switch = (sw, now)
+        fg, home = place[0], self._home
+        if not fg or fg == home[0]:
+            if fg and place[1]:
+                self._home = place
+            return True
+        by_user = self._switch[0] in ("any", fg) and now - self._switch[1] < 1.0
+        if fg not in self._targets or by_user or is_shell_window(home[0]) or self._restores >= self.MAX_RESTORES:
+            self._home = place  # 사용자가 옮긴 자리 -> 새 기준
+            return True
+        self._restores += 1
+        if restore_place(home):
+            self._msgs.append("[커서] 전송 뒤 옮겨간 커서를 원래 자리로 되돌림")
+        elif self._restores == self.MAX_RESTORES:
+            self._msgs.append("[커서] 커서를 원래 자리로 되돌리지 못함")
+        return True
+
+    def drain(self):
+        with self._lock:
+            out, self._msgs = self._msgs, []
+        return out
 
 
 def _win32gui():
@@ -721,6 +876,7 @@ class Engine:
         self._compose_cache = {}
         self._sent_times = []
         self._bg_mode = {}
+        self.guard = FocusGuard()
 
     def set_enabled(self, on):
         if on:
@@ -738,7 +894,12 @@ class Engine:
         self.log("전송 ON — 지금부터 실제로 보냅니다" if on else "전송 OFF — 감지·로그만 합니다(전송 안 함)")
         return True
 
+    def _guarding(self):
+        return self.can_send and self.s.data.get("restore_focus", True)
+
     def poll(self):
+        for msg in self.guard.drain():  # 감시 스레드의 기록은 여기서(화면 스레드) 로그로 남김
+            self.log(msg)
         wg = _win32gui()
         for src in self.s.sources:
             room = src["room"]
@@ -887,16 +1048,20 @@ class Engine:
         2026-12-14 사용자: "입력창 쓸 때 다른 말 쓰면 안 되는 것 같은데 다른 방법 없나" — 키 입력 방식은
         전송 순간 포커스를 가져가서 사용자가 다른 창에 치던 글이 섞임. 이 방식은 그런 간섭이 없음.
         (샌드박스에선 케이본드가 관리자 권한이라 UIPI로 막혀 시험 불가 — 관리자 권한인 전달기에서 자체 확인)"""
+        place = self.guard.capture() if self._guarding() else None
         set_text(c, text)
         ok, _ = wait_for_text(c, text, timeout=0.5)
         if not ok:
             return False
+        if place:
+            self.guard.watch(c, place)
         post_enter(c)
         return wait_until_empty(c, timeout=1.0)
 
     def _send_typing(self, name, c, text, t0):
         from pywinauto.controls.hwndwrapper import HwndWrapper
         box = HwndWrapper(c)
+        place = self.guard.capture() if self._guarding() else None
         if get_focused_hwnd() != c:
             box.click_input()
         box.type_keys(_TYPE_KEYS_SPECIAL.sub(r"{\1}", text), with_spaces=True, pause=0.01)
@@ -909,6 +1074,8 @@ class Engine:
         self._record_sent(name, text, t0, "키입력")
         if not wait_until_empty(c):
             self.log("[경고] '%s' 창에서 Enter 후에도 입력창이 비지 않음 — Enter로 전송이 안 되는 창일 수 있음" % name)
+        if place:  # 이 방식은 커서를 직접 옮겨서 치므로, 다 보낸 뒤 되돌림
+            self.guard.watch(c, place)
 
     def _record_sent(self, name, text, t0, how):
         self._sent_times.append(time.time())
@@ -1485,6 +1652,38 @@ def run_selftest():
             bad += 1
             print("FAIL strip_signature", repr(inp), repr(got))
 
+    # 전송 뒤 커서 되돌리기(2026-12-15): 창 10=1:N, 20=사용자가 치던 창(칸 21), 30=다른 창, 40=방
+    for label, home, others, steps, want_place, want_n in [
+            ("케이본드가 가져감 -> 되돌림", (20, 21), [], [((20, 21), None), ((10, 11), None)], (20, 21), 1),
+            ("두 번 가져감 -> 두 번 다", (20, 21), [], [((10, 11), None), ((10, 11), None)], (20, 21), 2),
+            ("사용자가 1:N을 직접 누름 -> 그대로", (20, 21), [], [((20, 21), 10), ((10, 11), None)], (10, 11), 0),
+            ("Alt+Tab -> 그대로", (20, 21), [], [((20, 21), "any"), ((10, 11), None)], (10, 11), 0),
+            ("작업표시줄에서 고름 -> 그대로", (20, 21), [], [((99, None), 99), ((10, 11), None)], (10, 11), 0),
+            ("다른 창으로 옮긴 뒤 가져감 -> 옮긴 자리로", (20, 21), [], [((30, 31), 30), ((10, 11), None)], (30, 31), 1),
+            ("원래 1:N에 있었음 -> 그대로", (10, 11), [], [((10, 11), None)], (10, 11), 0),
+            ("치던 방에도 보냄, 1:N이 가져감 -> 방으로", (40, 41), [40], [((40, 41), None), ((10, 11), None)], (40, 41), 1)]:
+        now_at, calls = {"p": home, "sw": None}, []
+        saved = {k: g[k] for k in ("get_user_place", "user_switch_target", "restore_place", "root_of", "is_shell_window")}
+        try:
+            g["get_user_place"] = lambda: now_at["p"]
+            g["user_switch_target"] = lambda: now_at["sw"]
+            g["restore_place"] = lambda p: (calls.append(p), now_at.__setitem__("p", p)) and True
+            g["root_of"] = lambda h: h
+            g["is_shell_window"] = lambda h: h == 99
+            fgd = FocusGuard()
+            for t in [10] + others:
+                fgd.watch(t, fgd.capture(), start_thread=False)
+            for now_at["p"], now_at["sw"] in steps:
+                fgd.step()
+            captured = fgd.capture()
+            fgd._targets = {10: 0}
+            done = not fgd.step()
+        finally:
+            g.update(saved)
+        if now_at["p"] != want_place or len(calls) != want_n or not done or captured != want_place:
+            bad += 1
+            print("FAIL focus guard", label, now_at, calls, done, captured)
+
     # 종목 입력칸(2026-12-15)
     uni = ["통당", "구통", "27.7.2통", "28.3.3통", "26-5", "25-10", "24-13"]
     for inp, exp in [("26-5", (["26-5"], [])),
@@ -1520,7 +1719,7 @@ def run_selftest():
         if not ok:
             bad += 1
             print("FAIL 1:N guard", n_windows, bg_works, eng3.stats, typed3, box3, eng3._bg_mode)
-    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송 + 종목입력 + 1:N + 서명제거, failures: %d"
+    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송 + 종목입력 + 1:N + 서명제거 + 커서되돌리기, failures: %d"
           % (len(SELFTEST_CASES), len(RULE_CASES), bad))
     return bad == 0
 
