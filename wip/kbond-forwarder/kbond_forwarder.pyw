@@ -289,8 +289,26 @@ def resolve_bond_tokens(text, universe):
 # ════════════════════════════════════════════════════════════════════
 HEADER_RE = re.compile(r"^(?P<sender>.+?)\s*\((?P<time>\d{2}:\d{2}:\d{2})\)\s*:\s*(?P<msg>.*)$")
 SYSTEM_LINE_RE = re.compile(r"님이 (입장|퇴장)")
-SIG_TAIL_RE = re.compile(r"\s*[\[(][^\[\]()]*[\])]\s*$")
-ANGLE_SIG_RE = re.compile(r"\s*<[^<>]*>\s*$")
+# 메시지 맨 끝 괄호 묶음 하나(안에 괄호가 한 번 더 있어도 됨: "[A증권 솔루션 (02-000-0000)]")
+TAIL_GROUP_RE = re.compile(r"\s*(?:[\[(](?:[^\[\]()]|[\[(][^\[\]()]*[\])])*[\])]|<[^<>]*>)\s*$")
+SIG_PHONE_RE = re.compile(r"(?<![\d.])\d{3,4}\s?[-.)~ ]\s?\d{3,4}(?![\d.%억])|[☎☏]")
+SIG_FIRM_RE = re.compile(r"증권|FICC|채권|솔루션|본부|팀\s*[\])>]?$|bgc|KIDB|IBKS", re.I)
+
+
+def strip_signature(body):
+    """맨 끝의 딜러 서명(회사·전화번호)을 뗌. 2026-12-15: 괄호가 겹친 서명과 서명 두 개가 연달아 붙은 메시지에서
+    회사 이름이 남아 나갔음 -> 겹친 괄호 허용 + 반복. 서명으로 안 보이는 괄호("(민4.029 끝.13)")는 호가 정보라 남김."""
+    body = body.strip()
+    while True:
+        m = TAIL_GROUP_RE.search(body)
+        if not m:
+            return body
+        g = m.group(0).strip()
+        # 번호 없는 회사 이름만 있는 서명은 짧은 것만 — "(A증권 사모사채 인수확약 / ...)"은 종목 정보(실데이터)
+        firm_only = len(g) <= 17 and SIG_FIRM_RE.search(g) and not re.search(r"\d|보증|확약|인수", g)
+        if not (g.startswith("<") or SIG_PHONE_RE.search(g) or firm_only):
+            return body
+        body = re.sub(r"[\s/|]+$", "", body[:m.start()])  # 서명 앞 구분용 "/"도 정리
 
 # 통안채 만기 표기("28.3.3통", "27.7.2 통", "28.3.3 통안", "통안 27.7.9")를 "27.7.2통" 하나로 통일한 뒤 종목으로 다룸.
 # "통영에코파워"처럼 "통" 뒤에 한글이 붙는 회사 이름은 제외(2026-12-14 실데이터).
@@ -440,8 +458,7 @@ def group_messages(lines):
             cur["parts"].append(s)
             cur["raw"] += " / " + s
     for mm in msgs:
-        body = SIG_TAIL_RE.sub("", " ".join(mm["parts"]).strip())
-        mm["body"] = ANGLE_SIG_RE.sub("", body)
+        mm["body"] = strip_signature(" ".join(mm["parts"]))
     return msgs
 
 
@@ -1448,6 +1465,26 @@ def run_selftest():
         bad += 1
         print("FAIL transient background failure", eng2._bg_mode, typed_calls, eng2.stats, box2)
 
+    # 서명 제거(2026-12-15: 회사채 뒤에 회사 이름이 남아 나간 건). 회사·번호는 가짜
+    q = "28.1.22(토) 가나금융30-3 (AAA) 민3.984(끝.56원)..팔자"
+    for inp, exp in [(q + " [가나증권 FI솔루션 (02-0000-0000)]", q),             # 괄호 겹침
+                     (q + " / [가나증권 FI솔루션 (02-0000-0000)]", q),
+                     (q + "  (가나 채권금융팀 0000-0000) [가나 채권금융부 0000-0000]", q),  # 서명 두 개
+                     (q + " (가나 금융투자솔루션 000-000)", q),
+                     (q + " (가나 6211.8241)", q),
+                     (q + " [가나 2184-2646/7]", q),
+                     (q + " <가나증권 0000-0000>", q),
+                     (q + " [가나증권]", q),
+                     ("27.6.11(금) 가나캐피탈538-4 팔자 (민 4.029, 끝전.13)",) * 2,    # 서명 없음 -> 호가 정보 유지
+                     ("27.1.12 가나캐417-7 팔자(수10)",) * 2,
+                     ("12/16 가나제삼차 3.60% 매도 (나다증권 사모사채 인수확약 / 본PF) (가나 02-0000-0000)",
+                      "12/16 가나제삼차 3.60% 매도 (나다증권 사모사채 인수확약 / 본PF)"),
+                     ("27.6.11 가나캐 팔자 (민 4.029 끝.13) [가나 0000-0000]", "27.6.11 가나캐 팔자 (민 4.029 끝.13)")]:
+        got = strip_signature(inp)
+        if got != exp:
+            bad += 1
+            print("FAIL strip_signature", repr(inp), repr(got))
+
     # 종목 입력칸(2026-12-15)
     uni = ["통당", "구통", "27.7.2통", "28.3.3통", "26-5", "25-10", "24-13"]
     for inp, exp in [("26-5", (["26-5"], [])),
@@ -1483,7 +1520,7 @@ def run_selftest():
         if not ok:
             bad += 1
             print("FAIL 1:N guard", n_windows, bg_works, eng3.stats, typed3, box3, eng3._bg_mode)
-    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송 + 종목입력 + 1:N, failures: %d"
+    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송 + 종목입력 + 1:N + 서명제거, failures: %d"
           % (len(SELFTEST_CASES), len(RULE_CASES), bad))
     return bad == 0
 
