@@ -30,6 +30,7 @@
   4) 상대가격         "23-10 +2원팔자"               -> "23-10 +2원 팔자"
   5) 스프레드 교체    원문 그대로
   6) 회사채           "28.7.24(월) 케이비캐피탈587-1 민 4.806% (끝.62, AA-) 팔자 +2원 100억" (2026-12-16 사용자 확정)
+                      등급이 안 적힌 호가는 인포맥스 등급을 넣음(공사채·특은채·은행채는 안 넣음).
                       다 알아듣지 못하면 원문에서 수수료 표시(수반, 수10)만 빼고 보냄. 화면의 "양식 맞춰 보냄"으로 끔.
   공통: 원 발신 딜러 서명([..] (..) <..>)은 뺌.
 
@@ -589,6 +590,13 @@ def _fmt_numbers(t):
     return sorted(re.sub(r"^0+(?=\.)", "", x) for x in re.findall(r"\d*\.\d+|\d+", t))
 
 
+def fill_rating(t):
+    """등급이 안 적힌 호가에 넣을 인포맥스 등급(2026-12-16 사용자). 공사채·특은채·은행채는 안 넣고, 확실하지 않으면 None."""
+    if corp_sectors(t) & {"공사채 전체", "RW 제로", "발전자회사", "특은채", "은행채"}:
+        return None
+    return RATINGS.lookup(t)
+
+
 def format_corp(t):
     return _format_corp(t)[0]
 
@@ -707,8 +715,8 @@ def _format_corp(t):
 
     if tail:
         inner.append("끝." + tail[1].split(".")[-1])
-    if rating:
-        r = rating[1].upper()
+    r = rating[1].upper() if rating else fill_rating(t)
+    if r:
         inner.append(r + "0" if r in ("AA", "A", "BBB") else r)
     if coupon:
         inner.append("쿠폰" + coupon[1])
@@ -2591,6 +2599,20 @@ def run_selftest():
             bad += 1
             print("FAIL 회사채 양식", txt, "|", tidy_corp(txt), "|", _format_corp(txt)[1])
 
+    # 등급 채우기(2026-12-16 사용자: 공사·특은·은행채 말고는 인포맥스 등급을 넣음)
+    global RATINGS
+    keep, RATINGS = RATINGS, rt
+    for txt, exp in [
+            ("28.4.18(화) 가나캐피탈228-3 (민4.5 끝.7) 팔자", "28.4.18(화) 가나캐피탈228-3 민 4.5% (끝.7, A+) 팔자"),
+            ("28.5.30 마바증권2501-1 (민4.5) 팔자", "28.5.30(화) 마바증권2501-1 민 4.5% (AA0) 팔자"),
+            ("28.4.18(화) 가나캐피탈228-3 (민4.5 끝.7 A-) 팔자", "28.4.18(화) 가나캐피탈228-3 민 4.5% (끝.7, A-) 팔자"),  # 적힌 등급이 먼저
+            ("27.3.9(화) 산금E88 (민3.9) 팔자", "27.3.9(화) 산금(~E88) 민 3.9% 팔자"),  # 특은채: 안 넣음
+            ("27.9.9 처음보는회사1 (민3.9) 팔자", "27.9.9(목) 처음보는회사1 민 3.9% 팔자"),  # 모르면 안 넣음
+            ("28.4.18(화) 가나캐피탈228-3 (민4.5) +2원 팔자 / +1원 사자", "28.4.18(화) 가나캐피탈228-3 (민4.5) +2원 팔자 / +1원 사자")]:
+        if tidy_corp(txt) != exp:
+            bad += 1
+            print("FAIL 등급 채우기", txt, "|", tidy_corp(txt))
+    RATINGS = keep
     for on, exp in [(True, ["28.7.24(월) 가나캐피탈587-1 민 4.806% 팔자"]),  # 두 사람이 다르게 쓴 같은 호가 -> 한 번
                     (False, ["28.7.24 가나캐587-1 (민4.806) 팔자", "가나캐피탈587-1(28.7.24) 민4.806 팔자"])]:
         logs = []
@@ -2730,7 +2752,7 @@ def run_selftest():
         if not ok:
             bad += 1
             print("FAIL 1:N guard", n_windows, bg_works, eng3.stats, typed3, box3, eng3._bg_mode)
-    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송 + 종목입력 + 1:N + 서명제거 + 커서되돌리기 + 채권구분 + 인포맥스등급 + 구분표 + 제외 + 두 방 + 1분한도 + 회사채양식, failures: %d"
+    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송 + 종목입력 + 1:N + 서명제거 + 커서되돌리기 + 채권구분 + 인포맥스등급 + 구분표 + 제외 + 두 방 + 1분한도 + 회사채양식 + 등급채우기, failures: %d"
           % (len(SELFTEST_CASES), len(RULE_CASES), bad))
     return bad == 0
 
