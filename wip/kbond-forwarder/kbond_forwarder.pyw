@@ -3,8 +3,8 @@
 케이본드 호가 전달기 — v0.4 (파일 하나, wip: 실제 전송 경로는 사용자 PC에서 확인 중)
 
 더블클릭하면 관리자 권한으로 다시 뜬 뒤(UAC '예' 1회) 제어창이 열림.
-- '[채권] 블커본드'에서 국고채·통안채 호가를, '[채권] 막무가내'에서 회사채 호가를 실시간으로 읽음
-  (2026-12-14 사용자: "회사채는 막무가내 대화방을 참고").
+- '[채권] 블커본드'에서 국고채·통안채·회사채 호가를, '[채권] 막무가내'에서 회사채 호가를 실시간으로 읽음
+  (2026-12-16: 공사·특은·은행채는 블커본드에도 올라와서 두 방을 같이 봄. 같은 호가는 60초 안에 한 번만 보냄).
 - 받는 사람마다 체크해둔 종목/회사채 조건에 맞는 것만 그 사람과의 1:1 대화창(또는 지정한 방)에 보냄.
 
 화면
@@ -59,7 +59,8 @@ LOG_PATH = os.path.join(HERE, "kbond_forwarder.log")
 MASTER_PATH = r"C:\KBond\KBondMessenger\data\msgissbondmast.txt"
 
 # 감시할 방과 그 방에서 가져올 것: "국고" = 국고채·통안채(회사채 제외), "회사채" = 회사채만, "전체"
-DEFAULT_SOURCES = [{"room": "[채권] 블커본드", "take": "국고"}, {"room": "[채권] 막무가내", "take": "회사채"}]
+# 블커본드는 전부(2026-12-16 사용자: "공사, 특은, 은행채들은 블커본드 방에도 올라온다"). 두 방에 같이 올라온 것은 중복 방지로 한 번만.
+DEFAULT_SOURCES = [{"room": "[채권] 블커본드", "take": "전체"}, {"room": "[채권] 막무가내", "take": "회사채"}]
 DEFAULT_TEST_ROOM = "[채권] Test"
 MSB_ALIASES = ["구구통", "구삼통", "통당", "구통", "삼통", "통딱", "국딱"]  # 긴 이름 먼저
 POLL_MS = 300
@@ -448,7 +449,7 @@ HEADER_RE = re.compile(r"^(?P<sender>.+?)\s*\((?P<time>\d{2}:\d{2}:\d{2})\)\s*:\
 SYSTEM_LINE_RE = re.compile(r"님이 (입장|퇴장)")
 # 메시지 맨 끝 괄호 묶음 하나(안에 괄호가 한 번 더 있어도 됨: "[A증권 솔루션 (02-000-0000)]")
 TAIL_GROUP_RE = re.compile(r"\s*(?:[\[(](?:[^\[\]()]|[\[(][^\[\]()]*[\])])*[\])]|<[^<>]*>)\s*$")
-SIG_PHONE_RE = re.compile(r"(?<![\d.])\d{3,4}\s?[-.)~ ]\s?\d{3,4}(?![\d.%억])|[☎☏]")
+SIG_PHONE_RE = re.compile(r"(?:(?<![\d.])|(?<=[A-Za-z]\.))\d{3,4}\s?[-.)~ ]\s?\d{3,4}(?![\d.%억])|[☎☏]")
 SIG_FIRM_RE = re.compile(r"증권|FICC|채권|솔루션|본부|팀\s*[\])>]?$|bgc|KIDB|IBKS", re.I)
 
 
@@ -499,7 +500,7 @@ BOND_TOKEN_RE = re.compile(_NB + r"(?P<bond>" + BOND_PAT + r")(?![\d가-힣])")
 # "교체", 끝의 "-"/"+", 띄어쓴 날짜까지 넓힘.
 MSG_DATE_RE = re.compile(r"(?<![\d.])(?P<y>\d{2})\.(?P<m>\d{1,2})\.\d{1,2}(?!\d)"
                          r"|(?<!\d)(?<!\d\s)(?P<y2>\d{2}) (?P<m2>\d{2}) \d{2}(?!\s?\d)")
-MD_DATE_RE = re.compile(r"(?<![\d/])\d{1,2}/\d{1,2}(?![\d/])")
+MD_DATE_RE = re.compile(r"(?<![\d/\-])\d{1,2}/\d{1,2}(?![\d/\-])")  # "18-10/25-10 사자"(국고채 종목 나열)는 날짜가 아님
 CORP_DIR_RE = re.compile(r"사자|팔자|매도|매수|팔거나|사거나|교체|[+\-]$")
 CONFIRM_MARK = "ㅎㅈ"
 _SIGN = {"+": "+", "사자": "+", "사고": "+", "사는": "+", "-": "-", "팔자": "-", "팔고": "-", "파는": "-"}
@@ -540,6 +541,11 @@ def _quote_text(q1, q2):
 
 def _item(kind, text, key, bonds=(), corp=False, attrs=None):
     return {"kind": kind, "text": text, "key": key, "bonds": list(bonds), "corp": corp, "attrs": attrs}
+
+
+def corp_key(text):
+    """중복 판단용: 두 방에 같은 호가를 올리면서 띄어쓰기·괄호·끝 기호만 다른 것은 같은 것으로 봄"""
+    return re.sub(r"[^0-9A-Za-z가-힣.+\-%]", "", text).strip(".")
 
 
 def classify(msg):
@@ -595,7 +601,7 @@ def classify(msg):
         return []  # "27.12.1통 호가 잇나여?" 같은 질문
 
     if (MSG_DATE_RE.search(msg) or MD_DATE_RE.search(msg)) and CORP_DIR_RE.search(msg):  # 7)
-        return [_item("회사채", orig, ("회사채", orig), corp=True, attrs=corp_attrs(orig))]
+        return [_item("회사채", orig, ("회사채", corp_key(orig)), corp=True, attrs=corp_attrs(orig))]
     return []
 
 
@@ -1148,6 +1154,12 @@ class Settings:
         if "source_room" in self.data:  # v0.3 설정 -> 감시 방 여러 개로
             self.data.pop("source_room")
             self.data["sources"] = [dict(s) for s in DEFAULT_SOURCES]
+        if self.data.get("sources_ver", 1) < 2:  # 블커본드에서 회사채도 읽기로 함(한 번만 바꿈 — 그 뒤 직접 고친 것은 그대로 둠)
+            for src in self.data["sources"]:
+                if src["room"] == DEFAULT_SOURCES[0]["room"] and src["take"] == "국고":
+                    src["take"] = "전체"
+                    log("'%s' 방에서 회사채 호가도 읽기로 바꿈" % src["room"])
+            self.data["sources_ver"] = 2
         for r in self.data["recipients"]:
             r.setdefault("enabled", True)
             r.setdefault("bonds", [])
@@ -1552,7 +1564,7 @@ def run_gui(smoke_seconds=None):
     allf = tk.Frame(right)
     allf.pack(fill="x")
 
-    corpf = tk.LabelFrame(right, text="회사채 (막무가내 방)", font=BOLD)
+    corpf = tk.LabelFrame(right, text="회사채 (막무가내 + 블커본드 방)", font=BOLD)
     corpf.pack(side="bottom", fill="x", pady=(6, 0))
     area = tk.Frame(right)
     area.pack(fill="both", expand=True)
@@ -2306,6 +2318,25 @@ def run_selftest():
             bad += 1
             print("FAIL 구분표", row, txt, "기대", exp)
 
+    # 두 방 같이 보기(2026-12-16): 블커본드의 회사채도 읽고, 두 방에 같이 올라온 호가는 한 번만
+    logs = []
+    two = Settings(path=os.devnull)
+    two.data["recipients"] = [{"name": "가", "enabled": True, "bonds": ["26-5"], "corp_all": False, "corp_unrated": False, "corp_rules": [],
+                               "corp_rows": {"은행채": {"on": True}}}]
+    e2 = Engine(two, logs.append, can_send=False)
+    takes = [x["take"] for x in two.sources]
+    e2.handle_lines(["딜러1 (09:00:01) : 28.1.15(금) 하나은행 (민3.9, 끝.5) 팔자", "딜러2 (09:00:01) : 26-5 555 팔자"], takes[0])
+    e2.handle_lines(["딜러1 (09:00:03) : 28.1.15(금) 하나은행(민3.9, 끝.5) 팔자 (", "딜러2 (09:00:04) : 26-5 555 팔자"], takes[1])
+    e2.handle_lines(["딜러1 (09:00:09) : 28.1.15(금) 하나은행 (민3.9, 끝.5) +1원 팔자"], takes[1])
+    got = [x.split(" : ", 1)[1] for x in logs]
+    if got != ["28.1.15(금) 하나은행 (민3.9, 끝.5) 팔자", "26-5 555-", "28.1.15(금) 하나은행 (민3.9, 끝.5) +1원 팔자"]:
+        bad += 1
+        print("FAIL 두 방", takes, logs)
+    if classify("18-10/25-10사자 다량 가능") or strip_signature("28.1.15 가나카드1 팔자 (민평: 4.0%, AA+) (가나증권 T.0000-0000)") \
+            != "28.1.15 가나카드1 팔자 (민평: 4.0%, AA+)":
+        bad += 1
+        print("FAIL 국고 나열/서명")
+
     # 제외(2026-12-16 사용자: "은행채인데 신한은행은 제외, 공사채인데 발전자회사는 제외")
     for name, ex, yes, no in [
             ("은행채", "신한은행", ["28.1.15 하나은행 팔자", "28.1.15 국민은행(~e1) 팔자"], ["28.1.15 신한은행 팔자", "28.1.15 신한채 팔자", "28.1.15 신은 팔자", "신한은행(28.1.15) 팔자"]),
@@ -2420,7 +2451,7 @@ def run_selftest():
         if not ok:
             bad += 1
             print("FAIL 1:N guard", n_windows, bg_works, eng3.stats, typed3, box3, eng3._bg_mode)
-    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송 + 종목입력 + 1:N + 서명제거 + 커서되돌리기 + 채권구분 + 인포맥스등급 + 구분표 + 제외, failures: %d"
+    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송 + 종목입력 + 1:N + 서명제거 + 커서되돌리기 + 채권구분 + 인포맥스등급 + 구분표 + 제외 + 두 방, failures: %d"
           % (len(SELFTEST_CASES), len(RULE_CASES), bad))
     return bad == 0
 
