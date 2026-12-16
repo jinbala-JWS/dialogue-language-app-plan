@@ -19,7 +19,8 @@
     "28년 3월 만기 카드채"    + 만기가 2028년 3월인 것    ("28.3", "27.1~28.6", "28년"도 됨)
     "공사채 전체", "RW 제로", "발전자회사", "특은채", "은행채", "조건부자본증권"   발행사 구분(줄임말 포함, 체크박스로도 됨)
     "캐피탈 AA- 이상"         + 등급 AAA~AA-               ("A+", "AA-, A+"처럼 콕 집어도 됨)
-  호가에 등급이 안 적혀 있으면 기본은 안 보냄 — "등급 표시 없는 호가도 보냄" 체크 시 보냄.
+  등급은 호가에 적힌 것이 먼저, 안 적혀 있으면 인포맥스 등급(kbond_ratings.csv, update_ratings.py로 갱신).
+  그래도 모르면 기본은 안 보냄 — "등급을 알 수 없는 호가도 보냄" 체크 시 보냄.
   발행사는 글자 그대로 비교함: "국카"(국민카드 약칭)는 "카드"로 안 잡힘 → 조건에 "국카"도 넣을 것.
 - 맨 아래: 로그. 설정은 같은 폴더 kbond_forwarder_settings.json에 자동 저장(받는 사람 이름이 들어가 git에 안 올림).
 
@@ -41,6 +42,7 @@
 """
 
 import argparse
+import csv
 import ctypes
 import datetime
 import json
@@ -825,6 +827,125 @@ def is_plain_sector(rule, name):
     return rule.get("sectors") == [name] and not (rule["issuers"] or rule["mat"] or rule["ratings"])
 
 
+# ════════════════════════════════════════════════════════════════════
+#  인포맥스 신용등급 (update_ratings.py가 만든 kbond_ratings.csv)
+# ════════════════════════════════════════════════════════════════════
+# 2026-12-16 사용자: "등급은 인포맥스에서 찾아봐". 호가에 등급이 안 적혀 있으면 만기일+발행사+회차로 종목을 찾아 그 등급을 씀.
+RATINGS_PATH = os.path.join(HERE, "kbond_ratings.csv")
+_NAME_ABBR = [("KB", "케이비"), ("IBK", "아이비케이"), ("SK", "에스케이"), ("LS", "엘에스"), ("LG", "엘지"), ("GS", "지에스"),
+              ("NH", "엔에이치"), ("BC", "비씨"), ("JB", "제이비"), ("BNK", "비엔케이"), ("DB", "디비"), ("IM", "아이엠"), ("HD", "에이치디"),
+              ("CJ", "씨제이"), ("KT", "케이티"), ("S-OIL", "에쓰오일"), ("SOIL", "에쓰오일"), ("에쓰-오일", "에쓰오일"), ("에스오일", "에쓰오일"), ("광역시도시공사", "도시공사"), ("석유화학", "석화"), ("엔솔", "에너지솔루션"),
+              ("금융지주", "지주"), ("캐피탈", "캐"), ("카드", "카"), ("커머셜", "커")]
+_NAME_SHORT = {"우금캐": "우리금융캐", "제이비우캐": "제이비우리캐", "한투캐": "한국투자캐", "농캐": "농협캐", "메캐": "메리츠캐", "롯캐": "롯데캐",
+               "국카": "국민카", "삼카": "삼성카", "현카": "현대카", "신카": "신한카", "우카": "우리카", "하카": "하나카", "롯카": "롯데카",
+               "현커": "현대커", "한투지주": "한국투자지주", "농금지주": "농협지주", "롯쇼": "롯데쇼핑", "유암코": "연합자산관리",
+               "한투증권": "한국투자증권", "미래에셋": "미래에셋증권", "산금": "산업금융", "산업은행": "산업금융", "중금": "중소기업은행", "기업은행": "중소기업은행",
+               "농금": "농업금융", "농금은행": "농업금융", "농금중앙회": "농업금융", "수금": "수산금융", "수출입": "한국수출입금융",
+               "수출입은행": "한국수출입금융", "신한": "신한은행", "하나": "하나은행", "우리": "우리은행", "국민": "국민은행",
+               "아이비캐": "아이비케이캐", "케이비카": "케이비국민카", "케이비국카": "케이비국민카", "가공": "한국가스공사",
+               "공급망": "공급망안정화기금",
+               "한전": "한국전력", "인도공": "인천도시공사", "한수원": "한국수력원자력", "캠코": "한국자산관리공사"}
+_SHORT_TERM_RE = re.compile(r"(?<![A-Za-z])CP(?![A-Za-z])|시피|전단채|전자단기", re.I)
+_SPECIAL_RE = re.compile(r"보증(?!공사)|신종|조건부|영구|후순위|\((?:[^()]*[/,\s])?후\s*[)/,]|\(상\s*[)/,]|콜|call", re.I)
+_HYBRID_RE = re.compile(_SPECIAL_RE.pattern.replace("보증(?!공사)|", "").replace("|콜|call", ""), re.I)
+
+
+def norm_issuer(s):
+    s = re.sub(r"\s+", "", s).upper()
+    for a, b in _NAME_ABBR:
+        s = s.replace(a, b)
+    s = re.sub(r"FRN$", "", s)
+    s = re.sub(r"^(산금|중금|농금|수금)채?[A-Z]{1,2}$", r"\1", s)  # "산금E88", "중금AG85"
+    s = re.sub(r"(?<=..)채권?$", "", s)
+    return _NAME_SHORT.get(s, s)
+
+
+def split_bond_name(name):
+    """'신한카드2174-3(사)' -> ('신한카', '2174-3')"""
+    name = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", " ", name)
+    m = re.search(r"([A-Za-z][A-Za-z&\-]{1,8}(?=\s?\d)|[A-Za-z&\-]*[가-힣][가-힣A-Za-z&\-]*(?:\s(?:캐피탈|카드)(?![가-힣]))?)\s*제?\s*(\d{1,4}(?:-\d{1,4})*)?", name)
+    return (norm_issuer(re.sub(r"제$", "", m.group(1))), m.group(2) or "") if m else ("", "")
+
+
+class Ratings:
+    def __init__(self, path=RATINGS_PATH):
+        self.path, self.mtime = path, None
+        self.clear()
+
+    def clear(self):
+        self.by_isin, self.by_mat, self.by_issuer, self.asof, self._cache = {}, {}, {}, "", {}
+
+    def add(self, isin, name, mat, rating, guar, sub):
+        r = norm_rating(rating)
+        if r not in RATING_ORDER:
+            return
+        issuer, series = split_bond_name(name)
+        self.by_isin[isin] = r
+        special = bool(guar == "보증" or guar == "일반보증" or sub not in ("", "선순위") or _SPECIAL_RE.search(name))
+        self.by_mat.setdefault(mat, []).append((issuer, series, r, special))
+        if not special:
+            self.by_issuer.setdefault(issuer, set()).add(r)
+
+    def refresh(self):
+        """파일이 새로 생겼거나 바뀌었으면 다시 읽음 -> 읽었으면 True"""
+        try:
+            m = os.path.getmtime(self.path)
+        except OSError:
+            return False
+        if m == self.mtime:
+            return False
+        self.mtime = m
+        self.clear()
+        with open(self.path, encoding="utf-8-sig", newline="") as f:
+            rows = csv.reader(f)
+            self.asof = next(rows, [""])[-1].replace("조회일", "").strip()
+            for r in rows:
+                if len(r) >= 6:
+                    self.add(*r[:6])
+        return True
+
+    def lookup(self, text):
+        """회사채 호가 문구 -> 등급 또는 None(확실하지 않으면 None)"""
+        if text not in self._cache:
+            if len(self._cache) > 5000:
+                self._cache.clear()
+            self._cache[text] = self._lookup(text)
+        return self._cache[text]
+
+    def _lookup(self, text):
+        if not self.by_isin or _SHORT_TERM_RE.search(text) or _CD_RE.search(text):  # CP·CD·전단채는 채권 등급과 다름
+            return None
+        m = re.search(r"KR[0-9A-Z]{10}(?![0-9A-Z])", text)
+        if m and m.group(0) in self.by_isin:
+            return self.by_isin[m.group(0)]
+        d = re.search(r"(?<![\d.])(\d{2})([. /])(\d{1,2})\2(\d{1,2})(?!\d)", text)
+        rest = re.sub(r"(?<![\d.])\d{2}([. /])\d{1,2}\1\d{1,2}\.?(?!\d)", " ", text)
+        rest = re.sub(r"(?<![가-힣])(?:만기|[월화수목금토일](?=\s))", " ", rest)
+        issuer, series = split_bond_name(rest)
+        if len(issuer) < 2:
+            return None
+        if d:
+            mat = "20%s-%02d-%02d" % (d.group(1), int(d.group(3)), int(d.group(4)))
+            day = self.by_mat.get(mat, [])
+            same = [b for b in day if b[0] == issuer]
+            if not same and len(issuer) >= 3:  # "국민카드" = "케이비국민카드", "알씨아이파이낸셜" = "알씨아이파이낸셜서비스.."
+                same = [b for b in day if b[0].endswith(issuer) or (issuer.endswith(b[0]) and len(b[0]) >= 3)
+                        or (b[0].startswith(issuer) and len(issuer) >= 4)]
+            exact = [b for b in same if series and b[1] == series]
+            if _HYBRID_RE.search(text) and not exact:  # "산금 조건부"를 같은 날 만기인 일반 산금채로 보지 않게
+                same = [b for b in same if b[3]]
+            found = {b[2] for b in (exact or same)}
+            if found:
+                return found.pop() if len(found) == 1 else None
+        if _SPECIAL_RE.search(text):  # 보증채·후순위 등은 발행사 등급과 다름
+            return None
+        found = self.by_issuer.get(issuer) or self.by_issuer.get("한국" + issuer) or set()  # 목록에 아직 없는 새 종목: 그 발행사 일반 채권이 모두 같은 등급일 때만
+        return next(iter(found)) if len(found) == 1 else None
+
+
+RATINGS = Ratings()
+
+
 def rule_matches(rule, item, include_unrated):
     text, attrs = item["text"], item["attrs"] or {}
     sectors = rule.get("sectors") or []
@@ -840,7 +961,7 @@ def rule_matches(rule, item, include_unrated):
         if not ym or not (tuple(rule["mat"][0]) <= tuple(ym) <= tuple(rule["mat"][1])):
             return False
     if rule["ratings"]:
-        r = attrs.get("rating")
+        r = attrs.get("rating") or RATINGS.lookup(text)  # 호가에 적힌 등급이 먼저, 없으면 인포맥스
         if r is None:
             return include_unrated
         if r not in rule["ratings"]:
@@ -1469,7 +1590,7 @@ def run_gui(smoke_seconds=None):
             log("'%s' 회사채 조건 삭제: %s" % (r["name"], describe_rule(rule)))
 
     tk.Checkbutton(top_c, text="회사채 전체", variable=corp_all_var, command=on_corp_flags).pack(side="left")
-    tk.Checkbutton(top_c, text="등급 표시 없는 호가도 보냄(등급 조건이 있을 때)", variable=corp_unrated_var,
+    tk.Checkbutton(top_c, text="등급을 알 수 없는 호가도 보냄(등급 조건이 있을 때)", variable=corp_unrated_var,
                    command=on_corp_flags).pack(side="left", padx=12)
     tk.Button(entf, text="조건 추가", command=add_rule).pack(side="left", padx=4)
     tk.Button(entf, text="선택한 조건 삭제", command=remove_rule).pack(side="left")
@@ -1556,6 +1677,23 @@ def run_gui(smoke_seconds=None):
     if not is_admin():
         log("[경고] 관리자 권한이 아님 — ON이 거부됩니다(감지·로그는 됨)")
 
+    def load_ratings():
+        try:
+            if RATINGS.refresh():
+                log("인포맥스 신용등급 %d종목 읽음 (조회일 %s)" % (len(RATINGS.by_isin), RATINGS.asof))
+                try:
+                    old = (datetime.date.today() - datetime.date.fromisoformat(RATINGS.asof)).days
+                except ValueError:
+                    old = 0
+                if old > 7:
+                    log("[알림] 신용등급이 %d일 전 것입니다 — update_ratings.py를 실행하면 새로 받습니다" % old)
+        except Exception as e:
+            log("[경고] 신용등급 파일을 못 읽음: %s" % e)
+
+    load_ratings()
+    if not RATINGS.by_isin:
+        log("[알림] 신용등급 파일이 없음 — 호가에 적힌 등급만 봅니다(update_ratings.py로 받을 수 있음)")
+
     def tick():
         try:
             engine.poll()
@@ -1564,6 +1702,7 @@ def run_gui(smoke_seconds=None):
         state["tick"] += 1
         if state["tick"] % 7 == 0:
             refresh_rlist()
+            load_ratings()
             try:
                 m = os.path.getmtime(MASTER_PATH)
                 if m != state["master_mtime"]:
@@ -1824,6 +1963,31 @@ def run_selftest():
             bad += 1
             print("FAIL sector rule", rtxt, txt)
 
+    # 인포맥스 등급으로 채우기(2026-12-16). 회사·종목은 가짜
+    rt = Ratings(path=os.devnull)
+    for row in [("KR6000000A11", "가나캐피탈228-3", "2028-04-18", "A+", "무보증", "선순위"),
+                ("KR6000000A12", "가나캐피탈230-1", "2028-05-02", "A+", "무보증", "선순위"),
+                ("KR6000000A13", "가나캐피탈신종자본증권9", "2050-05-02", "A-", "무보증", "후순위"),
+                ("KR6000000B11", "다라케미칼54-2", "2028-09-12", "AAA", "일반보증", "선순위"),
+                ("KR6000000B12", "다라케미칼55-1", "2029-01-12", "AA-", "무보증", "선순위"),
+                ("KR6000000C11", "케이비가나카드410-3", "2027-08-30", "AA+", "무보증", "선순위"),
+                ("KR6000000E11", "산업금융채권26신이0300-0309-1", "2027-03-09", "AAA", "무보증", "선순위"),
+                ("KR6000000F11", "에스케이303-2", "2027-06-09", "AA+", "무보증", "선순위"),
+                ("KR6000000D11", "마바증권3(후)", "2031-05-30", "AA-", "무보증", "후순위"),
+                ("KR6000000D12", "마바증권2501-1", "2028-05-30", "AA0", "무보증", "선순위")]:
+        rt.add(*row)
+    for txt, exp in [("28.4.18(화) 가나캐피탈228-3 (민4.5 끝.7) 팔자", "A+"), ("28 04 18 가나캐(민 4.5) 팔자", "A+"),
+                     ("가나캐피탈228-3(28.4.18, 화) 팔자", "A+"), ("29.7.7 가나캐피탈240-1 팔자", "A+"),   # 새 종목 -> 발행사 등급
+                     ("28.9.12 다라케미칼54-2 팔자", "AAA"), ("29.1.12 다라케미칼 팔자", "AA-"), ("29.9.9 다라케미칼60(은행보증) 팔자", None),
+                     ("27.8.30(월) 가나카드410-3 (민3.99) +2원 팔자", "AA+"), ("27.8.30 KB가나카드410-3 팔자", "AA+"),
+                     ("31.5.30(금) 마바증권3(후) 팔자", "AA-"), ("28.5.30 마바증권 팔자", "AA"), ("26.12.30 마바증권 CP 100억 팔자", None),
+                     ("27.9.9 처음보는회사 팔자", None),
+                     ("27.3.9(화) 산금 조건부(상) 팔자(민3.9)", None), ("27.3.9(화) 산금 팔자", "AAA"), ("27.3.9 산금E88 팔자", "AAA"),
+                     ("27.6.9(수)SK303-2[민4.1] 50억 팔자", "AA+"), ("가나캐피탈신종 KR6000000A13 150억 팔자", "A-")]:
+        if rt.lookup(txt) != exp:
+            bad += 1
+            print("FAIL rating lookup", txt, rt.lookup(txt), exp)
+
     # 서명 제거(2026-12-15: 회사채 뒤에 회사 이름이 남아 나간 건). 회사·번호는 가짜
     q = "28.1.22(토) 가나금융30-3 (AAA) 민3.984(끝.56원)..팔자"
     for inp, exp in [(q + " [가나증권 FI솔루션 (02-0000-0000)]", q),             # 괄호 겹침
@@ -1911,7 +2075,7 @@ def run_selftest():
         if not ok:
             bad += 1
             print("FAIL 1:N guard", n_windows, bg_works, eng3.stats, typed3, box3, eng3._bg_mode)
-    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송 + 종목입력 + 1:N + 서명제거 + 커서되돌리기 + 채권구분, failures: %d"
+    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송 + 종목입력 + 1:N + 서명제거 + 커서되돌리기 + 채권구분 + 인포맥스등급, failures: %d"
           % (len(SELFTEST_CASES), len(RULE_CASES), bad))
     return bad == 0
 
