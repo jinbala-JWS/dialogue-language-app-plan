@@ -16,6 +16,7 @@
 - 오른쪽 아래: 회사채 구분표. 공사채(전체/RW 제로/발전자회사) · 특은채 · 은행채 · 여전채(전체/카드/캐피탈) · 조건부자본증권.
   줄을 체크하면 받고, 만기("28.1"~"28.6", 한쪽만 써도 됨)·등급·발행사 칸을 채우면 그만큼 좁혀짐.
   한 줄 안은 모두 만족(AND), 여러 줄은 하나라도 맞으면(OR). 발행사 칸은 줄임말도 알아봄(국민카드 = 국카).
+  제외 칸: 회사 이름(줄임말 포함)이나 구분(발전자회사, RW 제로, 카드…), 호가에 적힌 말(지주보증, FRN…)을 쉼표로. 걸리면 그 줄로는 안 보냄.
 - 그 아래 추가 조건: 표로 안 되는 것(일반 회사채 등)을 말하듯이 입력. "28년 3월 만기 한화", "27.1~28.6 롯데 A+ 이상", "AA-, A+".
   여기의 발행사는 글자 그대로 비교함.
   등급은 호가에 적힌 것이 먼저, 안 적혀 있으면 인포맥스 등급(kbond_ratings.csv, update_ratings.py로 갱신).
@@ -735,6 +736,69 @@ _RULE_SECTOR_RES = [
     ("여전채 전체", re.compile(r"(?<![가-힣])여전채?(?:\s*전체)?(?![가-힣])")),
     ("공사채 전체", re.compile(r"(?<![가-힣])공사채?(?:\s*전체)?(?![가-힣])")),
 ]
+# 같은 회사의 다른 이름들(2026-12-16). 발행사 칸·제외 칸에 어느 이름으로 써도 같은 회사로 봄.
+_NOT_BANK = r"(?!\s?(?:카|캐|금융|지주|투자|증권|생명|라이프|자산|저축|신탁|손|파이낸|에프|주택|연금|은행\s*보증))"
+SAME_ISSUER = [re.compile(x, re.I) for x in [
+    r"산업금융|산업은행|" + _B + r"(?:산금|산은|KDB)" + _SUB, r"중소기업은행|기업은행|" + _B + r"(?:중금|기은|IBK)" + _SUB,
+    r"수출입|" + _B + r"수은", r"농업금융|농협(?:은행|중앙회|$)|" + _B + r"(?:농금|농은)" + _SUB, r"수산금융|수협|" + _B + r"수금" + _SUB,
+    r"국민" + _NOT_BANK + "|" + _B + r"국은", r"신한" + _NOT_BANK + "|" + _B + r"신은", r"우리" + _NOT_BANK, r"하나" + _NOT_BANK + "|" + _B + r"하은",
+    r"부산(?:은행|채)|" + _B + r"부은", r"대구(?:은행|채)|" + _B + r"대은|(?:아이엠|iM)\s?뱅크", r"경남(?:은행|채)|" + _B + r"경은",
+    r"광주(?:은행|채)|" + _B + r"광은", r"전북(?:은행|채)|" + _B + r"전은", r"제주(?:은행|채)|" + _B + r"제은",
+    r"스탠다드차타드|" + _B + r"SC(?:제일|은행|\s|$)", r"씨티",
+    r"한국전력|" + _B + r"(?:한전(?!산업|기술|KPS|KDN)|KEPCO)", r"도로공사|고속도로건설|" + _B + r"(?:한)?도공",
+    r"(?<!국가)철도공사|" + _B + r"(?:한국철도(?!시설)|철공|코레일)", r"국가철도|철도시설|" + _B + r"국철",
+    r"지역난방|" + _B + r"(?:한난|지난공)", r"한국가스(?!기술|텍)|" + _B + r"(?:가스공|가공|가스채)", r"수자원|" + _B + r"수공",
+    r"토지주택|토주공|대한주택공사|한국토지공사|엘에이치|" + _B + r"(?:토주|토공|토지채|LH" + _E + r")",
+    r"중벤|중진공|중소벤처|벤처기업진흥|중소기업진흥|" + _B + r"중진", r"장학", r"예금보험|" + _B + r"예보",
+    r"주택금융|주금공|" + _B + r"(?:한국)?주금|(?<![A-Za-z])MBS" + _E + "|" + _B + r"HF" + _E, r"해양진흥|해진공|" + _B + r"(?:해진|KOBC" + _E + r")",
+    r"광해|광업공|KOMIR|코미르", r"(?<!연합)자산관리공|" + _B + r"(?:한국)?자산관리(?!운용)|캠코|KAMCO|" + _B + r"(?:자관공|자산공)",
+    r"광물자원|" + _B + r"(?:한국)?광물", r"주택도시보증|" + _B + r"(?:허그|HUG" + _E + r")",
+    r"경기주택|" + _B + r"(?:GH" + _E + r"|경기도공|경도공)", r"서울주택|" + _B + r"SH(?:공사)?" + _E, r"인천(?:광역시)?도시공|" + _B + r"(?:인도공|IH" + _E + r")",
+    r"부산(?:광역시)?도시공|" + _B + r"(?:부도공|BMC" + _E + r")", r"인천국제공항|" + _B + r"인국공", r"서울교통|" + _B + r"(?:서교공|서울교공)",
+    r"부산교통|" + _B + r"(?:부교공|부산교공)", r"수력원자력|한수원|KHNP", r"남동\s?발|KOEN", r"중부\s?발|KOMIPO", r"서부\s?발|KOWEPO",
+    r"남부\s?발|KOSPO", r"동서\s?발|" + _B + r"EWP", r"알씨아이|" + _B + r"RCI", r"현대커머|" + _B + r"현커", r"연합자산관리|유암코|UAMCO"]]
+_SECTOR_PARENT = {"RW 제로": "공사채 전체", "발전자회사": "공사채 전체", "카드채": "여전채 전체", "캐피탈채": "여전채 전체"}
+
+
+def same_issuer(word, text):
+    return any(rx.search(word) and rx.search(text) for rx in SAME_ISSUER)
+
+
+def parse_exclude(s):
+    """제외 칸 "신한은행, 발전자회사" -> (구분들, 이름들)"""
+    s = re.sub(r"제외|빼고|말고", " ", s)
+    sectors = set()
+    for name, rx in _RULE_SECTOR_RES:
+        if rx.search(s):
+            sectors.add(name)
+            s = rx.sub(" ", s)
+    words = []
+    for w in re.split(r"[\s,，·/()]+", s):
+        if w in ("카드", "카드채", "카드사"):
+            sectors.add("카드채")
+        elif w in ("캐피탈", "캐피탈채", "캐피탈사", "캐"):
+            sectors.add("캐피탈채")
+        elif w and w not in _STOPWORDS:
+            words.append(w)
+    return sectors, words
+
+
+def exclude_covers(sectors, s):
+    """제외가 받으려는 구분을 통째로 지우는지(은행채 줄에서 '은행' 제외 등)"""
+    ex = parse_exclude(s)[0]
+    return bool(sectors) and all(x in ex or _SECTOR_PARENT.get(x) in ex or (x == "여전채 전체" and {"카드채", "캐피탈채"} <= ex)
+                                 for x in sectors)
+
+
+def is_excluded(s, text):
+    """제외에 걸리는 호가인지. 잘못 나가는 것보다 덜 나가는 쪽이 안전하므로 괄호 안까지 넓게 봄."""
+    sectors, words = parse_exclude(s)
+    return bool(sectors & corp_sectors(text)) or any(w.upper() in text.upper() or issuer_in_quote(w, text) or same_issuer(w, text)
+                                                     for w in words)
+
+
+_EXCLUDE_TOKEN = "(?:" + "|".join(rx.pattern for _, rx in _RULE_SECTOR_RES) + r"|[^\s,，·/]+)"
+_EXCLUDE_RE = re.compile("(" + _EXCLUDE_TOKEN + r"(?:\s*[,，·/]\s*" + _EXCLUDE_TOKEN + r")*)\s*(?:은|는|을|를)?\s*(?:제외|빼고|말고)", re.I)
 _STOPWORDS = {"만기", "회사채", "채권", "채", "이상", "이하", "등급", "물", "의", "및", "또는", "그리고", "월", "년"}
 
 
@@ -753,7 +817,14 @@ def _parse_ym(s, end=False):
 def parse_rule(text):
     """'28년 3월 만기 카드채 AA- 이상' -> {"text","issuers","mat":[[y,m],[y,m]]|None,"ratings":[...]}. 못 읽으면 None."""
     t = text.strip()
-    rest = t
+    rest = re.sub(r"[()]", " ", t)
+    # "은행채 신한은행 제외", "공사채 RW 제로, 발전자회사 빼고": '제외' 바로 앞 이름(쉼표로 이은 것 포함)만 뺌
+    ex = []
+    for m in _EXCLUDE_RE.finditer(rest):
+        ex += [re.sub(r"(?<=...)[은는을를]$", "", w.strip()) for w in re.split(r"[,，·/]", m.group(1))]
+    rest = _EXCLUDE_RE.sub(" ", rest)
+    if re.search(r"제외|빼고|말고", rest):
+        return None
     sectors = []
     for name, rx in _RULE_SECTOR_RES:
         if rx.search(rest):
@@ -806,7 +877,9 @@ def parse_rule(text):
         return None
     # "산금 조건부", "은행채 조건부"(쉼표 없이) = 그중 조건부자본증권만. 쉼표로 나누면 둘 중 하나
     coco_only = COCO in sectors and bool(issuers or len(sectors) > 1) and not re.search(r"[,，·/]", t)
-    return {"text": t, "issuers": issuers, "sectors": sectors, "coco_only": coco_only, "mat": mat,
+    if ex and exclude_covers(sectors, ", ".join(ex)):
+        return None
+    return {"text": t, "issuers": issuers, "sectors": sectors, "coco_only": coco_only, "mat": mat, "exclude": ", ".join(ex),
             "ratings": [r for r in RATING_ORDER if r in ratings]}
 
 
@@ -831,12 +904,14 @@ def describe_rule(rule):
             parts.append("등급: %s 이하" % rs[0])
         else:
             parts.append("등급: " + ", ".join(rs))
+    if rule.get("exclude"):
+        parts.append("제외: " + rule["exclude"])
     return " · ".join(parts)
 
 
 def is_plain_sector(rule, name):
     """만기·등급 없이 그 구분 하나뿐인 조건인지("공사채"와 "공사채 전체"는 같은 것) — 체크박스 표시용."""
-    return rule.get("sectors") == [name] and not (rule["issuers"] or rule["mat"] or rule["ratings"])
+    return rule.get("sectors") == [name] and not (rule["issuers"] or rule["mat"] or rule["ratings"] or rule.get("exclude"))
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -966,6 +1041,8 @@ RATINGS = Ratings()
 def rule_matches(rule, item, include_unrated):
     text, attrs = item["text"], item["attrs"] or {}
     sectors = rule.get("sectors") or []
+    if rule.get("exclude") and is_excluded(rule["exclude"], text):
+        return False
     if rule.get("coco_only"):
         base, coco = _corp_base_sectors(text)
         if not coco or not (any(w in text for w in rule["issuers"]) or base & set(sectors)):
@@ -990,7 +1067,7 @@ def rule_matches(rule, item, include_unrated):
 #  설정
 # ════════════════════════════════════════════════════════════════════
 # 구분표(2026-12-16 사용자: "공사채, 특은채, 은행채, 여전채 조건도 추가"). 받는 사람마다
-#   corp_rows = {"은행채": {"on": True, "from": "28.1", "to": "28.6", "rating": "AA-", "issuers": "국민, 신한"}, ...}
+#   corp_rows = {"은행채": {"on": True, "from": "28.1", "to": "28.6", "rating": "AA-", "issuers": "", "exclude": "신한은행"}, ...}
 # 칸에 친 글자를 그대로 저장. 한 줄 안은 모두 만족, 여러 줄은 하나라도 맞으면 보냄. 만기를 못 읽는 줄은 아무것도 안 보냄.
 CORP_TABLE = [("공사채", [("공사채 전체", "전체"), ("RW 제로", "RW 제로"), ("발전자회사", "발전자회사")]),
               ("특은채", [("특은채", "전체")]),
@@ -1016,12 +1093,14 @@ def parse_ym_cell(s, end=False):
 
 
 def row_rule(name, row):
-    """구분표 한 줄 -> 조건. 만기를 못 읽거나 앞뒤가 바뀌었으면 ValueError."""
+    """구분표 한 줄 -> 조건. 만기를 못 읽거나 앞뒤가 바뀌었거나, 제외가 그 구분 전체면 ValueError."""
     a, b = parse_ym_cell(row.get("from", "")), parse_ym_cell(row.get("to", ""), end=True)
     if a and b and a > b:
         raise ValueError("만기 순서")
+    if exclude_covers([name], row.get("exclude", "")):
+        raise ValueError("전부 제외")
     rating = row.get("rating", "") if name not in NO_RATING_ROWS else ""
-    return {"text": name, "issuers": [], "sectors": [name], "coco_only": False,
+    return {"text": name, "issuers": [], "sectors": [name], "coco_only": False, "exclude": row.get("exclude", "").strip(),
             "mat": [list(a or (2000, 1)), list(b or (2099, 12))] if a or b else None,
             "ratings": RATING_ORDER[:RATING_ORDER.index(rating) + 1] if rating in RATING_ORDER else []}
 
@@ -1032,7 +1111,7 @@ def row_issuers(row):
 
 def issuer_in_quote(word, text):
     """발행사 칸의 이름이 호가의 발행사인지. 줄임말도 같은 회사로 봄(국민카드 = 국카 = KB국카)."""
-    if word in strip_parens(text):
+    if word in strip_parens(text) or same_issuer(word, strip_parens(text)):
         return True
     issuer, short = quote_issuer(text)[0], re.sub(r"\s+", "", word).upper()
     for a, b in _NAME_ABBR:
@@ -1417,7 +1496,7 @@ def run_gui(smoke_seconds=None):
 
     BOLD = ("맑은 고딕", 10, "bold")
     root = tk.Tk()
-    root.geometry("1120x%d" % min(1010, root.winfo_screenheight() - 90))
+    root.geometry("%dx%d" % (min(1280, root.winfo_screenwidth() - 40), min(1010, root.winfo_screenheight() - 90)))
 
     btn = tk.Button(root, font=("맑은 고딕", 15, "bold"))
     btn.pack(fill="x", padx=8, pady=(8, 2))
@@ -1497,7 +1576,7 @@ def run_gui(smoke_seconds=None):
     tablef = tk.Frame(corpf)  # 구분표: 한 줄 = 한 구분
     tablef.pack(fill="x", padx=4)
     table = {}  # 구분 -> {"on","from","to","rating","issuers": 변수, "check","status": 위젯}
-    tk.Label(corpf, text="추가 조건 (표로 안 되는 것)   예) 28년 3월 만기 한화   /   27.1~28.6 롯데 A+ 이상   /   AA-, A+",
+    tk.Label(corpf, text="추가 조건 (표로 안 되는 것)   예) 28년 3월 만기 한화   /   27.1~28.6 롯데 A+ 이상   /   롯데 롯데캐피탈 제외",
              fg="#555", anchor="w").pack(fill="x", pady=(6, 0))
     entf = tk.Frame(corpf)
     entf.pack(fill="x", pady=2)
@@ -1644,8 +1723,9 @@ def run_gui(smoke_seconds=None):
 
     def paint_row(name):
         c = table[name]
-        row = {k: c[k].get() for k in ("from", "to", "issuers")}
-        bad = False
+        row = {k: c[k].get() for k in ("from", "to", "issuers", "exclude")}
+        bad, ex_bad = False, exclude_covers([name], c["exclude"].get())
+        c["exclude_w"].config(bg=BAD_BG if ex_bad else "white")
         for k in ("from", "to"):
             try:
                 parse_ym_cell(row[k], end=k == "to")
@@ -1654,7 +1734,7 @@ def run_gui(smoke_seconds=None):
                 bad = True
                 c[k + "_w"].config(bg=BAD_BG)
         on = bool(c["on"].get())
-        if not bad:
+        if not bad and not ex_bad:
             try:
                 row_rule(name, row)
             except ValueError:
@@ -1662,8 +1742,9 @@ def run_gui(smoke_seconds=None):
                 c["to_w"].config(bg=BAD_BG)
         c["check"].config(bg=ON_BG if on else OFF_BG, activebackground=ON_BG if on else OFF_BG)
         filled = any(v.strip() for v in row.values()) or c["rating"].get() != ANY
-        c["status"].config(text="만기 확인 — 안 보냄" if bad and on else "만기 확인" if bad else
-                           "체크하면 적용" if filled and not on else "", fg="#c62828" if bad else "#777")
+        what = "만기 확인" if bad else "전부 제외됨" if ex_bad else ""
+        c["status"].config(text=what + (" (안 보냄)" if on else "") if what else
+                           "체크하면 적용" if filled and not on else "", fg="#c62828" if what else "#777")
 
     def load_table(r):
         flush_table()
@@ -1671,7 +1752,7 @@ def run_gui(smoke_seconds=None):
         for name, c in table.items():
             row = (r or {}).get("corp_rows", {}).get(name, {})
             c["on"].set(1 if row.get("on") else 0)
-            for k in ("from", "to", "issuers"):
+            for k in ("from", "to", "issuers", "exclude"):
                 c[k].set(row.get(k, ""))
             c["rating"].set(row["rating"] + ("" if row["rating"] == "AAA" else " 이상") if row.get("rating") else ANY)
             paint_row(name)
@@ -1679,11 +1760,13 @@ def run_gui(smoke_seconds=None):
 
     def describe_row(name, row):
         rule = row_rule(name, row)
-        parts = [describe_rule({**rule, "sectors": [], "mat": None})] if rule["ratings"] else []
+        parts = [describe_rule({**rule, "sectors": [], "mat": None, "exclude": ""})] if rule["ratings"] else []
         if rule["mat"]:
             parts.insert(0, "만기 %s~%s" % (row["from"].strip(), row["to"].strip()))
         if row_issuers(row):
             parts.append("발행사: " + "·".join(row_issuers(row)))
+        if rule["exclude"]:
+            parts.append("제외: " + rule["exclude"])
         return " · ".join(parts) or "조건 없이 모두"
 
     def commit_row(name):
@@ -1700,7 +1783,8 @@ def run_gui(smoke_seconds=None):
             return
         rating = c["rating"].get().replace(" 이상", "")
         new = {"on": bool(c["on"].get()), "from": c["from"].get().strip(), "to": c["to"].get().strip(),
-               "rating": "" if rating == ANY else rating, "issuers": c["issuers"].get().strip()}
+               "rating": "" if rating == ANY else rating, "issuers": c["issuers"].get().strip(),
+               "exclude": c["exclude"].get().strip()}
         paint_row(name)
         old = r["corp_rows"].get(name, {})
         if all(new[k] == old.get(k, False if k == "on" else "") for k in new):
@@ -1711,7 +1795,8 @@ def run_gui(smoke_seconds=None):
             try:
                 what = describe_row(name, new) if new["on"] else "해제"
             except ValueError:
-                what = "만기를 읽지 못해 보내지 않음 (예: 28.3)"
+                what = ("이 구분이 전부 제외돼서 보내지 않음" if exclude_covers([name], new["exclude"])
+                        else "만기를 읽지 못해 보내지 않음 (예: 28.3)")
             log("'%s' %s: %s" % (r["name"], name, what))
 
     def flush_table():
@@ -1726,20 +1811,21 @@ def run_gui(smoke_seconds=None):
         tstate["jobs"][name] = root.after(700, lambda: commit_row(name))
 
     def build_table():
-        for col, (text, span) in {0: ("구분", 2), 2: ("만기 (년.월, 비우면 전체)", 3), 5: ("등급", 1),
-                                  6: ("발행사 (비우면 전체, 여러 곳은 쉼표)", 2)}.items():
+        for col, (text, span) in {0: ("구분", 2), 2: ("만기 (년.월)", 3), 5: ("등급", 1),
+                                  6: ("발행사 (비우면 전체)", 1), 7: ("제외 (예: 신한은행, 발전자회사)", 2)}.items():
             tk.Label(tablef, text=text, fg="#555", anchor="w").grid(row=0, column=col, columnspan=span, sticky="w", padx=4)
-        tablef.columnconfigure(6, weight=1)
+        tablef.columnconfigure(6, weight=1, uniform="names")
+        tablef.columnconfigure(7, weight=1, uniform="names")
         n = 1
         for group, lines in CORP_TABLE:
-            ttk.Separator(tablef).grid(row=n, column=0, columnspan=8, sticky="ew", pady=1)
+            ttk.Separator(tablef).grid(row=n, column=0, columnspan=9, sticky="ew", pady=1)
             tk.Label(tablef, text=group, font=BOLD, anchor="w").grid(row=n + 1, column=0, sticky="w", padx=(4, 10))
             n += 1
             for name, label in lines:
                 c = table[name] = {"on": tk.IntVar(), "from": tk.StringVar(), "to": tk.StringVar(),
-                                   "rating": tk.StringVar(value=ANY), "issuers": tk.StringVar()}
+                                   "rating": tk.StringVar(value=ANY), "issuers": tk.StringVar(), "exclude": tk.StringVar()}
                 commit = lambda e=None, x=name: commit_row(x)  # noqa: E731
-                c["check"] = tk.Checkbutton(tablef, text=label, variable=c["on"], anchor="w", width=10, command=commit)
+                c["check"] = tk.Checkbutton(tablef, text=label, variable=c["on"], anchor="w", width=9, command=commit)
                 c["check"].grid(row=n, column=1, sticky="w", padx=(0, 8))
                 for k, col in (("from", 2), ("to", 4)):
                     c[k + "_w"] = tk.Entry(tablef, textvariable=c[k], width=7, justify="center", font=("맑은 고딕", 10))
@@ -1753,11 +1839,12 @@ def run_gui(smoke_seconds=None):
                     cb.grid(row=n, column=5, padx=8)
                     cb.bind("<MouseWheel>", lambda e: "break")  # 휠만 굴려도 등급이 바뀌는 것 방지
                     cb.bind("<<ComboboxSelected>>", commit)
-                c["issuers_w"] = tk.Entry(tablef, textvariable=c["issuers"], font=("맑은 고딕", 10))
-                c["issuers_w"].grid(row=n, column=6, sticky="ew", padx=2)
-                c["status"] = tk.Label(tablef, width=18, anchor="w")
-                c["status"].grid(row=n, column=7, sticky="w", padx=4)
-                for k in ("from", "to", "issuers"):
+                for k, col in (("issuers", 6), ("exclude", 7)):
+                    c[k + "_w"] = tk.Entry(tablef, textvariable=c[k], width=10, font=("맑은 고딕", 10))
+                    c[k + "_w"].grid(row=n, column=col, sticky="ew", padx=3)
+                c["status"] = tk.Label(tablef, width=17, anchor="w")
+                c["status"].grid(row=n, column=8, sticky="w", padx=4)
+                for k in ("from", "to", "issuers", "exclude"):
                     c[k].trace_add("write", lambda *_a, x=name: cell_changed(x))
                     c[k + "_w"].bind("<Return>", commit)
                     c[k + "_w"].bind("<FocusOut>", commit)
@@ -1778,7 +1865,7 @@ def run_gui(smoke_seconds=None):
             return
         rule = parse_rule(rule_var.get())
         if not rule:
-            log("[회사채 조건] 알아듣지 못했습니다: %r — 발행사/만기/등급 중 하나는 있어야 함" % rule_var.get())
+            log("[회사채 조건] 알아듣지 못했습니다: %r — 발행사/만기/등급 중 하나는 있어야 함(뺄 것은 '은행채 신한은행 제외'처럼 뒤에)" % rule_var.get())
             return
         r["corp_rules"].append(rule)
         rule_var.set("")
@@ -2219,6 +2306,33 @@ def run_selftest():
             bad += 1
             print("FAIL 구분표", row, txt, "기대", exp)
 
+    # 제외(2026-12-16 사용자: "은행채인데 신한은행은 제외, 공사채인데 발전자회사는 제외")
+    for name, ex, yes, no in [
+            ("은행채", "신한은행", ["28.1.15 하나은행 팔자", "28.1.15 국민은행(~e1) 팔자"], ["28.1.15 신한은행 팔자", "28.1.15 신한채 팔자", "28.1.15 신은 팔자", "신한은행(28.1.15) 팔자"]),
+            ("은행채", "신한, 하나채", ["28.1.15 우리은행 팔자"], ["28.1.15 신은 팔자", "28.1.15 하나은행 팔자", "28.1.15 하은 팔자"]),
+            ("공사채 전체", "발전자회사", ["28.1.15 한전900 팔자", "28.1.15 도로공사 팔자"], ["28.1.15 한수원60 팔자", "28.1.15 서부발83 팔자", "28.1.15 한국남동발전 팔자"]),
+            ("공사채 전체", "RW 제로, 한국전력", ["28.1.15 도로공사 팔자"], ["28.1.15 LH400 팔자", "28.1.15 한전900 팔자", "28.1.15 캠코 팔자"]),
+            ("공사채 전체", "LH", ["28.1.15 SH공사 팔자"], ["28.1.15 토지주택470 팔자", "28.1.15 토주공 팔자"]),
+            ("특은채", "산업은행", ["28.1.15 중금채 팔자"], ["28.1.15 산금채(~E8) 팔자", "28.1.15 산금E88 팔자", "28.1.15 산업금융채권 팔자"]),
+            ("여전채 전체", "카드, 메리츠캐피탈", ["28.1.15 하나캐400 팔자"], ["28.1.15 국카400 팔자", "28.1.15 메리츠캐 팔자"]),
+            ("캐피탈채", "지주보증", ["28.1.15 한투캐100 팔자"], ["28.1.15 한투캐100(지주보증) 팔자"]),
+            ("은행채", "은행", [], ["28.1.15 하나은행 팔자"]), ("RW 제로", "공사채", [], ["28.1.15 캠코 팔자"])]:
+        rr = {"enabled": True, "bonds": [], "corp_all": False, "corp_unrated": False, "corp_rules": [],
+              "corp_rows": {name: {"on": True, "exclude": ex}}}
+        for txt, exp in [(x, True) for x in yes] + [(x, False) for x in no]:
+            it = {"kind": "회사채", "text": txt, "key": txt, "bonds": [], "corp": True, "attrs": corp_attrs(txt)}
+            if bool(recipient_wants(rr, it)) != exp:
+                bad += 1
+                print("FAIL 제외", name, ex, txt, "기대", exp)
+    for rtxt, exp in [("은행채 신한은행 제외", (["은행채"], [], "신한은행")), ("공사채 (발전 자회사 제외)", (["공사채 전체"], [], "발전 자회사")),
+                      ("28년 공사채 RW 제로, 발전자회사는 빼고 AA+ 이상", (["공사채 전체"], [], "RW 제로, 발전자회사")),
+                      ("롯데 롯데캐피탈 제외", ([], ["롯데"], "롯데캐피탈")), ("신한은행 제외", None), ("카드, 캐피탈 제외", None),
+                      ("제외 신한은행", None), ("은행채 은행 제외", None)]:
+        pr = parse_rule(rtxt)
+        if (pr and (pr["sectors"], pr["issuers"], pr["exclude"])) != exp:
+            bad += 1
+            print("FAIL 제외 조건", rtxt, pr)
+
     # 서명 제거(2026-12-15: 회사채 뒤에 회사 이름이 남아 나간 건). 회사·번호는 가짜
     q = "28.1.22(토) 가나금융30-3 (AAA) 민3.984(끝.56원)..팔자"
     for inp, exp in [(q + " [가나증권 FI솔루션 (02-0000-0000)]", q),             # 괄호 겹침
@@ -2306,7 +2420,7 @@ def run_selftest():
         if not ok:
             bad += 1
             print("FAIL 1:N guard", n_windows, bg_works, eng3.stats, typed3, box3, eng3._bg_mode)
-    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송 + 종목입력 + 1:N + 서명제거 + 커서되돌리기 + 채권구분 + 인포맥스등급 + 구분표, failures: %d"
+    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송 + 종목입력 + 1:N + 서명제거 + 커서되돌리기 + 채권구분 + 인포맥스등급 + 구분표 + 제외, failures: %d"
           % (len(SELFTEST_CASES), len(RULE_CASES), bad))
     return bad == 0
 

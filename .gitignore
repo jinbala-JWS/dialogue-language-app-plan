@@ -7,3 +7,4 @@ kbond_forwarder_settings.json
 kbond_forwarder_settings.json.tmp
 # 인포맥스에서 받은 등급 데이터 — 올리지 않음
 kbond_ratings.csv*
+kbond_ratings.log

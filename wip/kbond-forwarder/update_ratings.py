@@ -6,6 +6,7 @@
 - 인포맥스에 로그인돼 있어야 함. 조회용 엑셀을 따로(최소화) 띄우고 끝나면 닫음 — 열려 있는 엑셀은 안 건드림.
 - 결과 파일은 인포맥스 데이터라 git에 안 올림.
 실행: python update_ratings.py [--limit N]
+예약: 윈도우 작업 스케줄러 "케이본드 등급 갱신"(매주 금요일 12:10, 2026-12-16 사용자). 결과는 kbond_ratings.log.
 """
 import argparse
 import csv
@@ -20,6 +21,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 MASTER_PATH = r"C:\KBond\KBondMessenger\data\msgissbondmast.txt"
 OUT_PATH = os.path.join(HERE, "kbond_ratings.csv")
+LOG_PATH = os.path.join(HERE, "kbond_ratings.log")  # 예약 실행(pythonw, 창 없음) 때만 씀
 ITEMS = ["신용평가등급", "보증형태", "후순위채구분"]
 CHUNK = 1000
 SKIP_RE = re.compile(r"유동화|국고|통화안정|국민주택|재정증권|개인투자용")
@@ -110,4 +112,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.stdout is None:
+        sys.stdout = sys.stderr = open(LOG_PATH, "a", encoding="utf-8", buffering=1)
+        print("\n=== %s 예약 실행" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     main()
