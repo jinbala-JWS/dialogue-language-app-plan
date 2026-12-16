@@ -17,6 +17,7 @@
   조건 여러 개는 하나라도 맞으면(OR).
     "카드, 캐피탈"            발행사 이름에 카드 또는 캐피탈이 들어간 것
     "28년 3월 만기 카드채"    + 만기가 2028년 3월인 것    ("28.3", "27.1~28.6", "28년"도 됨)
+    "공사채 전체", "RW 제로", "발전자회사", "특은채", "은행채"   발행사 구분(줄임말 포함, 체크박스로도 됨)
     "캐피탈 AA- 이상"         + 등급 AAA~AA-               ("A+", "AA-, A+"처럼 콕 집어도 됨)
   호가에 등급이 안 적혀 있으면 기본은 안 보냄 — "등급 표시 없는 호가도 보냄" 체크 시 보냄.
   발행사는 글자 그대로 비교함: "국카"(국민카드 약칭)는 "카드"로 안 잡힘 → 조건에 "국카"도 넣을 것.
@@ -637,6 +638,75 @@ _RULE_RATING_RE = re.compile(
     r"(?<![A-Za-z0-9])(AAA|AA[+\-0]?|A[+\-0]?|BBB[+\-0]?|BB[+\-0]?)(?![A-Za-z0-9])\s*(이상|이하)?", re.I)
 _YM_RE = re.compile(r"(?:20)?(?P<y>\d{2})\s*(?:년\s*(?P<m1>\d{1,2})\s*월|[.\-/]\s*(?P<m2>\d{1,2})(?![\d.]))")
 _Y_RE = re.compile(r"(?:20)?(?P<y>\d{2})\s*년")
+
+# ── 채권 구분(2026-12-16 사용자: 공사채를 전체 / RW 제로 / 발전자회사로, 특은채·은행채도 구분. "공사라는 말 안 들어가거나
+# 줄임말도 다 포함") — 종목마스터의 발행사 이름과 실제 호가 950종의 표기로 만듦.
+# RW 제로 = 사용자가 준 목록 9곳: 장학재단, 중벤공, 예금보험공사, 주택금융공사(MBS 포함), 토지주택공사, 해양진흥공사,
+# 광해광업공단, 자산관리공사, 광물자원공사.
+_B = r"(?<![가-힣A-Za-z])"  # 줄임말은 단어 첫머리에서만
+_E = r"(?![A-Za-z])"
+RW0_RE = re.compile(
+    r"장학재단|" + _B + r"(?:한국)?장학"
+    r"|중벤|중진공|중소벤처|벤처기업진흥|중소기업진흥|" + _B + r"중진"
+    r"|예금보험|" + _B + r"예보"
+    r"|주택금융|주금공|" + _B + r"(?:한국)?주금|(?<![A-Za-z])MBS" + _E + "|" + _B + r"HF" + _E +
+    r"|토지주택|토주공|대한주택공사|한국토지공사|엘에이치|" + _B + r"(?:토주|토공|토지채|LH" + _E + r")"
+    r"|해양진흥|해진공|" + _B + r"(?:해진|KOBC" + _E + r")"
+    r"|광해|광업공단|" + _B + r"(?:한국)?광업공|KOMIR|코미르"
+    r"|(?<!연합)자산관리공|" + _B + r"(?:한국)?자산관리(?!운용)|캠코|KAMCO|" + _B + r"(?:자관공|자산공)"  # 연합자산관리(유암코) 제외
+    r"|광물자원|" + _B + r"(?:한국)?광물", re.I)
+GENCO_RE = re.compile(
+    r"수력원자력|한수원|KHNP|(?:남동|중부|서부|남부|동서)\s?발(?=전|채|\s|\d|$)"
+    r"|" + _B + r"(?:KOEN|KOMIPO|KOWEPO|KOSPO|EWP)" + _E, re.I)
+PUBLIC_RE = re.compile(
+    r"공사(?!모)|공단(?!지)|한국전력|" + _B + r"(?:한전(?!산업|기술|KPS|KDN)|KEPCO)"
+    r"|고속도로건설|국가철도|철도시설|철도공|" + _B + r"(?:한국철도|철공|코레일|국철)"
+    r"|지역난방|" + _B + r"(?:한난|지난공)|한국가스(?!기술|텍)|" + _B + r"(?:가스공|가공|가스채|수공|수자원|석유공|석탄공|농어촌공)"
+    r"|한국수자원|한국석유|한국공항|인국공|항만공|공항공|산업단지|산단공|주택도시보증|" + _B + r"(?:허그|HUG" + _E + r")"
+    r"|해외인프라|경기주택|서울주택|도시개발공|" + _B + r"(?:GH|SH|IH|BMC)(?![A-Za-z])"
+    r"|" + _B + r"(?:한)?도공|" + _B + r"(?:인|인천|부|부산|서|서울|경|경기|광|광주|대|대전|대구|울|울산|세종|평택|용인|하남|안산|김해|고양|과천)"
+    r"(?:도공|도시공|교통공|주공|교공)|" + _B + r"(?:강원|충북|충남|전북|전남|경북|경남|제주|경|충|강|전|제)(?:개공|개발공)", re.I)
+# 특은채: 산업·기업·수출입·농협·수협. 산은캐피탈, IBK캐피탈, 농협금융지주(농금지주) 같은 자회사·지주는 아님
+_SUB = r"(?!\s?(?:캐|지주|금융지주|투자|증권|생명|손보|손해|저축|자산|연금|리스|카드))"
+POLICY_RE = re.compile(
+    r"산업금융|중소기업금융|" + _B + r"(?:산금|중금|농금|수금)" + _SUB + r"(?:\s*은행)?"
+    r"|농업금융(?:채권)?|수산금융(?:채권)?|(?:한국)?산업은행|중소기업은행|(?:IBK)?기업은행|(?:한국)?수출입(?:은행|금융)?"
+    r"|(?:농협|수협)(?:은행|중앙회)|" + _B + r"(?:산은|기은|수은|농은|KDB|IBK)(?=\s*(?:\d|채|$|\s))" + _SUB, re.I)
+BANK_RE = re.compile(
+    r"(?<!저축)(?<!상호)은행(?!\s*(?:보증|지주|연합))|스탠다드차타드|SC제일|씨티|(?:아이엠|iM|케이|카카오|토스)\s?뱅크"
+    r"|" + _B + r"(?:국민|신한|우리|하나|KB국민|부산|대구|경남|광주|전북|제주)채" + r"|" + _B + r"(?:국은|신은|하은|부은|대은|경은|광은|전은|제은)(?![가-힣])"
+    r"|" + _B + r"국민(?=\s*(?:\d|$|\s))", re.I)
+_CD_RE = re.compile(r"(?<![A-Za-z])CD(?!\s*(?:FRN|\+|91|금리))|[시씨]디", re.I)
+SECTORS = ["공사채 전체", "RW 제로", "발전자회사", "특은채", "은행채"]
+
+
+def corp_sectors(text):
+    """회사채 호가 문구 -> 해당하는 구분들. 괄호 안("(AAA/은행보증)", "(우리은행)")은 발행사가 아니라서 안 봄."""
+    t = text
+    for _ in range(3):
+        t = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", " ", t)
+    out = set()
+    if RW0_RE.search(t):
+        out |= {"공사채 전체", "RW 제로"}
+    if GENCO_RE.search(t):
+        out |= {"공사채 전체", "발전자회사"}
+    if PUBLIC_RE.search(t):
+        out.add("공사채 전체")
+    if not _CD_RE.search(t):  # 은행 CD는 채권이 아님(CD FRN은 채권)
+        if POLICY_RE.search(t):
+            out.add("특은채")
+        if BANK_RE.search(POLICY_RE.sub(" ", t)):
+            out.add("은행채")
+    return out
+
+
+_RULE_SECTOR_RES = [
+    ("RW 제로", re.compile(r"(?:(?<![A-Za-z])RW|위험\s*가중치?)\s*(?:제로|zero|0(?!\d)\s*%?)(?:\s*채권?)?|무위험(?:\s*채권?)?", re.I)),
+    ("발전자회사", re.compile(r"발전\s*자회사(?:채권?)?|(?<![가-힣])(?:발전채|발전사|발전|발자)(?![가-힣])")),
+    ("특은채", re.compile(r"(?<![가-힣])특수?은행?채?(?![가-힣])")),
+    ("은행채", re.compile(r"(?<![가-힣])은행채?(?![가-힣])")),
+    ("공사채 전체", re.compile(r"(?<![가-힣])공사채?(?:\s*전체)?(?![가-힣])")),
+]
 _STOPWORDS = {"만기", "회사채", "채권", "채", "이상", "이하", "등급", "물", "의", "및", "또는", "그리고", "월", "년"}
 
 
@@ -656,8 +726,16 @@ def parse_rule(text):
     """'28년 3월 만기 카드채 AA- 이상' -> {"text","issuers","mat":[[y,m],[y,m]]|None,"ratings":[...]}. 못 읽으면 None."""
     t = text.strip()
     rest = t
+    sectors = []
+    for name, rx in _RULE_SECTOR_RES:
+        if rx.search(rest):
+            sectors.append(name)
+            rest = rx.sub(" ", rest)
+    if "공사채 전체" in sectors and ({"RW 제로", "발전자회사"} & set(sectors)):  # "공사채 RW 제로" = 공사채 중 RW 제로만
+        sectors.remove("공사채 전체")
+    sectors = [x for x in SECTORS if x in sectors]
     ratings = set()
-    for m in _RULE_RATING_RE.finditer(t):
+    for m in _RULE_RATING_RE.finditer(rest):
         r = norm_rating(m.group(1))
         if r not in RATING_ORDER:
             continue
@@ -696,14 +774,16 @@ def parse_rule(text):
             w = w[:-1]
         if w and w not in _STOPWORDS and w not in issuers:
             issuers.append(w)
-    if not (issuers or mat or ratings):
+    if not (issuers or sectors or mat or ratings):
         return None
-    return {"text": t, "issuers": issuers, "mat": mat,
+    return {"text": t, "issuers": issuers, "sectors": sectors, "mat": mat,
             "ratings": [r for r in RATING_ORDER if r in ratings]}
 
 
 def describe_rule(rule):
     parts = []
+    if rule.get("sectors"):
+        parts.append("구분: " + "·".join(rule["sectors"]))
     if rule["issuers"]:
         parts.append("발행사: " + "·".join(rule["issuers"]))
     if rule["mat"]:
@@ -722,9 +802,16 @@ def describe_rule(rule):
     return " · ".join(parts)
 
 
+def is_plain_sector(rule, name):
+    """만기·등급 없이 그 구분 하나뿐인 조건인지("공사채"와 "공사채 전체"는 같은 것) — 체크박스 표시용."""
+    return rule.get("sectors") == [name] and not (rule["issuers"] or rule["mat"] or rule["ratings"])
+
+
 def rule_matches(rule, item, include_unrated):
     text, attrs = item["text"], item["attrs"] or {}
-    if rule["issuers"] and not any(w in text for w in rule["issuers"]):
+    sectors = rule.get("sectors") or []
+    if (rule["issuers"] or sectors) and not (any(w in text for w in rule["issuers"])
+                                             or corp_sectors(text) & set(sectors)):
         return False
     if rule["mat"]:
         ym = attrs.get("ym")
@@ -766,6 +853,11 @@ class Settings:
                 pr = parse_rule(kw)
                 if pr:
                     rules.append(pr)
+            for i, rule in enumerate(rules):  # 구분(sectors)이 생기기 전에 저장된 조건: "공사채"=글자 "공사" -> 구분으로
+                if "sectors" not in rule:
+                    rules[i] = parse_rule(rule["text"]) or dict(rule, sectors=[])
+                    if rules[i]["sectors"]:
+                        log("'%s' 회사채 조건 '%s'을(를) 새 구분으로 바꿈: %s" % (r["name"], rule["text"], describe_rule(rules[i])))
         self.save()
 
     def _migrate_legacy(self, log):
@@ -1169,8 +1261,11 @@ def run_gui(smoke_seconds=None):
     rule_var = tk.StringVar()
     top_c = tk.Frame(corpf)
     top_c.pack(fill="x")
-    tk.Label(corpf, text="예) 카드, 캐피탈   /   28년 3월 만기 카드채   /   27.1~28.6 캐피탈 AA- 이상   /   A+ 카드",
+    tk.Label(corpf, text="예) 카드, 캐피탈   /   28년 3월 만기 카드채   /   27.1~28.6 캐피탈 AA- 이상   /   28년 RW 제로",
              fg="#555").pack(anchor="w")
+    secf = tk.Frame(corpf)  # 자주 쓰는 구분은 체크로(체크 = 그 이름의 조건 한 줄 추가)
+    secf.pack(fill="x")
+    sector_vars = {}
     entf = tk.Frame(corpf)
     entf.pack(fill="x", pady=2)
     rule_entry = tk.Entry(entf, textvariable=rule_var, font=("맑은 고딕", 10))
@@ -1201,6 +1296,8 @@ def run_gui(smoke_seconds=None):
     def refresh_rules():
         rules_lb.delete(0, "end")
         r = selected()
+        for name, v in sector_vars.items():
+            v.set(1 if r and any(is_plain_sector(x, name) for x in r["corp_rules"]) else 0)
         if not r:
             return
         for rule in r["corp_rules"]:
@@ -1306,6 +1403,25 @@ def run_gui(smoke_seconds=None):
             r["corp_all"] = bool(corp_all_var.get())
             r["corp_unrated"] = bool(corp_unrated_var.get())
             save_and_refresh()
+
+    def on_sector(name):
+        r = selected()
+        if not r:
+            log("[회사채 조건] 먼저 왼쪽에서 받는 사람을 고르세요")
+            refresh_rules()
+            return
+        on = bool(sector_vars[name].get())
+        r["corp_rules"] = [x for x in r["corp_rules"] if not is_plain_sector(x, name)]
+        if on:
+            r["corp_rules"].append(parse_rule(name))
+        save_and_refresh()
+        refresh_rules()
+        log("'%s' 회사채 구분 %s: %s" % (r["name"], "체크" if on else "해제", name))
+
+    for name in SECTORS:
+        sector_vars[name] = tk.IntVar()
+        tk.Checkbutton(secf, text=name, variable=sector_vars[name],
+                       command=lambda n=name: on_sector(n)).pack(side="left", padx=(0, 8))
 
     def add_rule(_=None):
         r = selected()
@@ -1497,7 +1613,14 @@ RULE_CASES = [
     ("A+ 카드", "발행사: 카드 · 등급: A+"),
     ("카드 AA-, A+", "발행사: 카드 · 등급: AA-, A+"),
     ("2028-03 캐피탈", "발행사: 캐피탈 · 만기: 2028.03"),
-    ("28년 은행채", "발행사: 은행 · 만기: 2028.01~2028.12"),
+    ("28년 은행채", "구분: 은행채 · 만기: 2028.01~2028.12"),
+    ("공사채", "구분: 공사채 전체"),
+    ("공사채 전체", "구분: 공사채 전체"),
+    ("공사채 RW 제로 28년", "구분: RW 제로 · 만기: 2028.01~2028.12"),
+    ("RW0", "구분: RW 제로"),
+    ("발전자회사 AAA", "구분: 발전자회사 · 등급: AAA"),
+    ("특은채, 카드", "구분: 특은채 · 발행사: 카드"),
+    ("기업은행", "발행사: 기업은행"),
     ("A 이하", "등급: A 이하"),
 ]
 
@@ -1632,6 +1755,39 @@ def run_selftest():
         bad += 1
         print("FAIL transient background failure", eng2._bg_mode, typed_calls, eng2.stats, box2)
 
+    # 채권 구분(2026-12-16): 줄임말 포함, 이름이 비슷한 다른 발행사는 제외
+    P, Z, G_, T, B = "공사채 전체", "RW 제로", "발전자회사", "특은채", "은행채"
+    for names, exp in [
+            ("장학재단 한국장학재단 장학채 중벤공 중진공 중소벤처기업진흥채권 예금보험공사 예보채 예보 주택금융공사MBS 주금공MBS 주금공 주금 MBS "
+             "토지주택채권 토지주택 토주공 토주 LH LH공사 한국해양진흥공사 해진공 해양진흥 한국광해광업공단 광해공단 광업공단 "
+             "자산관리공사 한국자산관리공사 캠코 자산관리 광물자원공사 광물공 광물자원", {P, Z}),
+            ("한국수력원자력 한수원 남동발전 한국서부발전 중부발전 남부발전 동서발전 남동발 서부발", {P, G_}),
+            ("한국전력 한전 도로공사 도공 철도공사 국가철도 지역난방공사 한난 가스공사 가공 수자원공사 수공 인천도시공사 인도공 부도공 "
+             "경기주택 GH SH공사 인국공 항만공사 주택도시보증공사 허그 경남개발공사 부산교통공사", {P}),
+            ("산금 산금채 산금E88 산업금융채권 산업은행 중금 중금채 중금G27 기업은행 IBK기업은행 중소기업은행 수출입 수출입은행 수은채 농금 농금채 "
+             "농금은행 농업금융채권 농협은행 수금 수산금융채권 수협은행", {T}),
+            ("국민은행 신한은행 신한채 하나채 우리은행채 하나은행 SC은행 스탠다드차타드은행 부산은행 경남은행 아이엠뱅크 iM뱅크", {B}),
+            ("연합자산관리 산은캐피탈 산은캐 IBK캐피탈 IBK캐 아이비케이캐피탈 농금지주 농협금융지주 하나금융지주 신한카드 국민카드 하나캐피탈 "
+             "통영에코파워 한화에너지 SK가스 코오롱인더스트리 부산시채권 국주 LG에너지솔루션", set())]:
+        for nm in names.split():
+            for txt in ("28.1.15(금) %s (민3.9 끝.5 AAA) 팔자" % nm, "%s(28.1.15, 금) 팔자" % nm):
+                got = corp_sectors(txt)
+                if got != exp:
+                    bad += 1
+                    print("FAIL corp_sectors", txt, got, exp)
+    for txt, exp in [("28.9.12 가나케미칼54-2 (AAA/은행보증) 팔자", set()), ("26.12.24 가나제일차(우리은행) 팔자", set()),
+                     ("12/30 경남은행 CD 3.35% 매도", set()), ("27.1.15 신한은행 (민3.7) CD FRN 팔자", {B}),
+                     ("27.4.9 산금 팔고 28.1.2 하나은행 사자 교체", {T, B})]:
+        if corp_sectors(txt) != exp:
+            bad += 1
+            print("FAIL corp_sectors", txt, corp_sectors(txt), exp)
+    for rtxt, txt, exp in [("공사채", "28.1.15 한전1100 팔자", True), ("공사채 RW 제로", "28.1.15 한전1100 팔자", False),
+                           ("공사채 RW 제로", "28.1.15 캠코 팔자", True), ("28년 RW 제로", "29.1.15 캠코 팔자", False),
+                           ("특은채, 카드", "28.1.15 가나카드 팔자", True), ("특은채, 카드", "28.1.15 하나은행 팔자", False)]:
+        if rule_matches(parse_rule(rtxt), classify(txt)[0], False) != exp:
+            bad += 1
+            print("FAIL sector rule", rtxt, txt)
+
     # 서명 제거(2026-12-15: 회사채 뒤에 회사 이름이 남아 나간 건). 회사·번호는 가짜
     q = "28.1.22(토) 가나금융30-3 (AAA) 민3.984(끝.56원)..팔자"
     for inp, exp in [(q + " [가나증권 FI솔루션 (02-0000-0000)]", q),             # 괄호 겹침
@@ -1719,7 +1875,7 @@ def run_selftest():
         if not ok:
             bad += 1
             print("FAIL 1:N guard", n_windows, bg_works, eng3.stats, typed3, box3, eng3._bg_mode)
-    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송 + 종목입력 + 1:N + 서명제거 + 커서되돌리기, failures: %d"
+    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송 + 종목입력 + 1:N + 서명제거 + 커서되돌리기 + 채권구분, failures: %d"
           % (len(SELFTEST_CASES), len(RULE_CASES), bad))
     return bad == 0
 
