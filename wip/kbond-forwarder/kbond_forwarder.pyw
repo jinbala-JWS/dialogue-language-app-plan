@@ -75,6 +75,10 @@ MAX_SENDS_PER_MIN = 60
 # 그 뒤 1:N 창을 막았다가, 2026-12-15 사용자가 직접 요청해서 다시 허용. 대신 추가할 때 확인창(기본값 '아니오')을
 # 거치고, 같은 이름의 창이 여러 개 열려 있으면(1:N 창 두 개가 모두 '1:N 대화' 등) 어느 쪽인지 모르므로 보내지 않음.
 BLOCKED_KINDS = set()
+OLD_MSG_SEC = 120  # 올라온 지 이보다 오래된 글은 안 보냄(2026-12-16 사고: 2시간치 옛 호가가 한꺼번에 나감)
+# 1:N에 연달아 보내면 케이본드가 받는 사람 수만큼 줄을 찍음(2026-12-16 실측: 0.2초 안이면 45건 중 22건, 1초 넘게 띄우면 572건 중 0건)
+MULTI_GAP_SEC = 1.2
+MULTI_WAIT_MAX_SEC = 20  # 차례를 기다리다 이만큼 늦은 호가는 버림
 MAX_KEEP_CHARS = 20000
 REATTACH_EVERY_SEC = 5
 CHAT_CLASSES = {"TfrmDccChat": "1:1", "TfrmDetach": "방", "TfrmMultiChat": "1:N"}
@@ -912,7 +916,7 @@ def group_messages(lines):
             continue
         m = HEADER_RE.match(s)
         if m:
-            cur = {"sender": m.group("sender"), "parts": [m.group("msg")], "raw": s}
+            cur = {"sender": m.group("sender"), "parts": [m.group("msg")], "raw": s, "time": m.group("time")}
             msgs.append(cur)
         elif SYSTEM_LINE_RE.search(s) and len(s) < 40:
             cur = None
@@ -924,15 +928,27 @@ def group_messages(lines):
     return msgs
 
 
-def new_suffix(old, new, log):
+def is_old_message(hms, now=None):
+    """글 머리의 시각 "13:39:23"이 지금보다 OLD_MSG_SEC 넘게 지났는지(자정 넘김 고려)"""
+    h, m, s = map(int, hms.split(":"))
+    now = now or datetime.datetime.now()
+    age = (now.hour * 3600 + now.minute * 60 + now.second - h * 3600 - m * 60 - s) % 86400
+    return OLD_MSG_SEC < age < 86400 - 3600
+
+
+def new_suffix(old, new, log, plen=None):
+    """old = 지난번 이력의 끝부분, plen = 지난번 이력 전체 길이 -> 그 뒤에 새로 붙은 글.
+    2026-12-16 사고: 끝 200자를 앞에서부터 찾았더니, 같은 긴 목록을 두 번 올린 글에서 첫 번째 것을 찾아 그 뒤 2시간치를
+    새 글로 봄. 그래서 자리(plen)로 먼저 보고, 이력이 잘렸으면 긴 것부터 '마지막' 위치를 찾음(틀려도 덜 보내는 쪽)."""
     if not old:
         return ""
-    if new.startswith(old):
-        return new[len(old):]
-    marker = old[-200:]
-    i = new.find(marker)
-    if i != -1:
-        return new[i + len(marker):]
+    if plen is not None and len(old) <= plen <= len(new) and new[plen - len(old):plen] == old:
+        return new[plen:]
+    for n in (len(old), 5000, 1000, 200):
+        if n <= len(old):
+            i = new.rfind(old[-n:])
+            if i != -1:
+                return new[i + n:]
     log("[경고] 이전 위치를 못 찾음(이력 창이 새로고침된 듯) — 이번 폴링은 건너뜀")
     return ""
 
@@ -1655,6 +1671,8 @@ class Engine:
         self.paused = set()  # 1분 한도를 넘어 멈춘 받는 사람(저장 안 함 — 다시 켜거나 새로 열면 풀림)
         self._bg_mode = {}
         self.guard = FocusGuard()
+        self.outbox = {}  # 1:N 창 -> 차례를 기다리는 [(들어온 시각, 문구)]
+        self._multi_last = {}
 
     def set_enabled(self, on):
         if on:
@@ -1672,6 +1690,7 @@ class Engine:
             for name in list(self.paused):
                 self.resume(name)
         self.enabled = on
+        self.outbox.clear()
         self.log("전송 ON — 지금부터 실제로 보냅니다" if on else "전송 OFF — 감지·로그만 합니다(전송 안 함)")
         return True
 
@@ -1681,6 +1700,7 @@ class Engine:
     def poll(self):
         for msg in self.guard.drain():  # 감시 스레드의 기록은 여기서(화면 스레드) 로그로 남김
             self.log(msg)
+        self.flush_outbox()
         wg = _win32gui()
         for src in self.s.sources:
             room = src["room"]
@@ -1708,14 +1728,20 @@ class Engine:
             if n == st["plen"]:
                 continue
             cur = get_text(st["hwnd"])
-            suffix = new_suffix(st["prev"], cur, self.log)
+            suffix = new_suffix(st["prev"], cur, self.log, st["plen"])
             st["prev"], st["plen"] = cur[-MAX_KEEP_CHARS:], len(cur)
             if suffix:
-                self.handle_lines(suffix.split("\r\n"), src["take"])
+                self.handle_lines(suffix.split("\r\n"), src["take"], live=True)
 
-    def handle_lines(self, lines, take, replay=False):
+    def handle_lines(self, lines, take, replay=False, live=False):
         dedup = self.s.data.get("dedup_sec", DEDUP_SEC)
-        for mm in group_messages(lines):
+        msgs = group_messages(lines)
+        if live:
+            fresh = [m for m in msgs if not is_old_message(m["time"])]
+            if len(fresh) < len(msgs):
+                self.log("[경고] 올라온 지 %d분 넘은 글 %d개가 새 글처럼 들어와서 보내지 않음" % (OLD_MSG_SEC // 60, len(msgs) - len(fresh)))
+            msgs = fresh
+        for mm in msgs:
             for item in self.items_of(mm["body"]):
                 if not source_takes(take, item):
                     continue
@@ -1738,7 +1764,7 @@ class Engine:
                             continue
                         self.recent[k] = time.time()
                     if self.enabled and not replay:
-                        self.send(name, text)
+                        self.submit(name, text)
                     else:
                         self.log("[OFF·%s] → %s : %s" % (item["kind"], name, text))
 
@@ -1782,6 +1808,31 @@ class Engine:
                      "다시 보내려면 왼쪽에서 고르고 [받기 켜기/끄기]" % (name, cap))
             return False
         return True
+
+    def submit(self, name, text):
+        """1:N은 간격을 두고 차례로, 나머지는 바로"""
+        if find_chat_window_kind(name)[1] != "1:N":
+            self.send(name, text)
+            return
+        self.outbox.setdefault(name, []).append((time.time(), text))
+        self.flush_outbox()
+
+    def flush_outbox(self):
+        for name, q in list(self.outbox.items()):
+            r = self.s.get(name)
+            if not self.enabled or not r or not r["enabled"]:
+                q.clear()
+            while q:
+                t, text = q[0]
+                if time.time() - t > MULTI_WAIT_MAX_SEC:
+                    q.pop(0)
+                    self.hold(name, text, "1:N 차례를 기다리다 %d초가 지나 건너뜀" % MULTI_WAIT_MAX_SEC)
+                    continue
+                if name not in self.paused and time.time() - self._multi_last.get(name, 0) < MULTI_GAP_SEC:
+                    break
+                q.pop(0)
+                self.send(name, text)
+                self._multi_last[name] = time.time()
 
     def send(self, name, text):
         if name in self.s.source_rooms:  # 감시하는 방에는 절대 안 보냄
@@ -2761,6 +2812,50 @@ def run_selftest():
         if bool(recipient_wants(rr, it)) != exp:
             bad += 1
             print("FAIL 구분표", row, txt, "기대", exp)
+
+    # 옛날 글이 한꺼번에 나간 사고(2026-12-16): 같은 긴 목록을 두 번 올린 경우 / 이력 앞이 잘린 경우 / 시각이 지난 글 / 1:N 간격
+    post = "27.1.8 가나캐피탈1 팔자\r\n" * 12
+    h1 = "가 (10:00:00) : " + post + "나 (10:05:00) : 26-5 55+\r\n" * 900 + "가 (13:39:20) : " + post
+    h2 = h1 + "다 (13:39:24) : 26-5 56+\r\n"
+    keep, warn = h1[-MAX_KEEP_CHARS:], []
+    got = [new_suffix(keep, h2, warn.append, len(h1)), new_suffix(keep, h2[500:], warn.append, len(h1)), new_suffix(h1[-300:], h2[500:], warn.append, len(h1)),
+           new_suffix(keep, h1, warn.append, len(h1)), new_suffix(keep, "새로 열림", warn.append, len(h1)), len(warn)]
+    new1 = "다 (13:39:24) : 26-5 56+\r\n"
+    if got != [new1, new1, new1, "", "", 1]:
+        bad += 1
+        print("FAIL new_suffix", [x if isinstance(x, int) else len(x) for x in got])
+    noon = datetime.datetime(2026, 12, 16, 13, 39, 24)
+    got = [is_old_message(x, noon) for x in ("13:39:20", "13:37:30", "13:37:00", "10:00:00", "13:39:40")] \
+        + [is_old_message("23:59:50", datetime.datetime(2026, 12, 17, 0, 0, 5))]
+    if got != [False, False, True, True, False, False]:
+        bad += 1
+        print("FAIL 지난 글", got)
+    g, keep_fn, clock = globals(), (find_chat_window_kind, time.time), [1000.0]
+    st6, sent6, log6 = Settings(path=os.devnull), [], []
+    st6.data["recipients"] = [{"name": n, "enabled": True, "bonds": ["26-5", "통당"], "corp_all": False, "corp_unrated": False, "corp_rules": [], "corp_rows": {}}
+                              for n in ("1:N 대화", "나")]
+    e6 = Engine(st6, log6.append, can_send=False)
+    e6.enabled, e6.send = True, lambda n, t: sent6.append((round(clock[0] - 1000, 1), n, t))
+    try:
+        g["find_chat_window_kind"], time.time = (lambda t: (1, "1:N" if "1:N" in t else "1:1")), (lambda: clock[0])
+        nowt = datetime.datetime.now().strftime("%H:%M:%S")
+        e6.handle_lines(["가 (%s) : 26-5 56+" % nowt, "가 (%s) : 통당 64-" % nowt, "가 (%s) : 26-5 57-" % nowt], "전체", live=True)
+        for _ in range(12):
+            clock[0] += 0.3
+            e6.flush_outbox()
+        got = [(t, x) for t, n, x in sent6 if n != "나"]
+        n_direct = [t for t, n, _ in sent6 if n == "나"]
+        e6.outbox["1:N 대화"] = [(clock[0] - 30, "늦은 것")]
+        e6.flush_outbox()
+        e6.outbox["1:N 대화"] = [(clock[0], "끈 뒤")]
+        e6.enabled = False
+        e6.flush_outbox()
+    finally:
+        g["find_chat_window_kind"], time.time = keep_fn
+    if [x for _, x in got] != ["26-5 56+", "통당 64-", "26-5 57-"] or min(b[0] - a[0] for a, b in zip(got, got[1:])) < 1.2 \
+            or n_direct != [0.0] * 3 or len(sent6) != 6 or not any("늦은 것" in x for x in log6) or e6.outbox["1:N 대화"]:
+        bad += 1
+        print("FAIL 1:N 간격", sent6, log6, e6.outbox)
 
     # 두 방 같이 보기(2026-12-16): 블커본드의 회사채도 읽고, 두 방에 같이 올라온 호가는 한 번만
     logs = []
