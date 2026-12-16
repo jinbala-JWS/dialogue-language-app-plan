@@ -32,7 +32,7 @@
   6) 회사채           원문 그대로
   공통: 원 발신 딜러 서명([..] (..) <..>)은 뺌.
 
-안전장치: 감시 방에는 절대 안 보냄 / 중복 실행 차단 / 같은 사람에게 같은 내용은 60초 내 1번 /
+안전장치: 한 사람에게 1분에 60건을 넘기면 그 사람만 멈춤 / 감시 방에는 절대 안 보냄 / 중복 실행 차단 / 같은 사람에게 같은 내용은 60초 내 1번 /
 입력창에 쓰던 글 있으면 보류 / Enter 전에 입력창을 다시 읽어 확인 / type_keys 특수문자 이스케이프 /
 화면 잠금 중 실패는 보류로 기록.
 전송 뒤 케이본드가 커서를 그 창으로 가져가면 원래 치던 자리로 되돌림(설정 restore_focus=false로 끔).
@@ -65,8 +65,9 @@ DEFAULT_TEST_ROOM = "[채권] Test"
 BOND_ALIASES = ["구구통", "구삼통", "통당", "구통", "삼통", "통딱", "국딱", "국당", "국전"]  # 긴 이름 먼저. 국당·국전은 2026-12-16 추가
 POLL_MS = 300
 DEDUP_SEC = 60
-# 1분에 이보다 많이 보내려 하면 전송을 스스로 OFF (설정 max_sends_per_min으로 조정)
-MAX_SENDS_PER_MIN = 30
+# 받는 사람 한 명에게 1분에 이보다 많이 보내려 하면 그 사람만 멈춤 (설정 max_sends_per_min으로 조정)
+# 처음엔 전체 합쳐 30건에 전송 OFF였는데, 받는 사람이 늘면서 정상적인 양에도 자주 꺼져서 바꿈(2026-12-16 사용자 승인).
+MAX_SENDS_PER_MIN = 60
 # 2026-12-14 사고: '1:N 대화' 창을 받는 사람으로 추가 → 1:N에 체크된 ~12명에게 5건씩 실제로 나감.
 # 그 뒤 1:N 창을 막았다가, 2026-12-15 사용자가 직접 요청해서 다시 허용. 대신 추가할 때 확인창(기본값 '아니오')을
 # 거치고, 같은 이름의 창이 여러 개 열려 있으면(1:N 창 두 개가 모두 '1:N 대화' 등) 어느 쪽인지 모르므로 보내지 않음.
@@ -1290,7 +1291,8 @@ class Engine:
         self.stats = {"detected": 0, "sent": 0, "held": 0, "noone": 0}
         self.src = {}  # room -> {"hwnd","prev","plen","last_try","last_err"}
         self._compose_cache = {}
-        self._sent_times = []
+        self._sent_times = {}  # 받는 사람 -> 최근 1분 전송 시각들
+        self.paused = set()  # 1분 한도를 넘어 멈춘 받는 사람(저장 안 함 — 다시 켜거나 새로 열면 풀림)
         self._bg_mode = {}
         self.guard = FocusGuard()
 
@@ -1306,6 +1308,9 @@ class Engine:
             if reason:
                 self.log("[ON 거부] " + reason)
                 return False
+        if on:
+            for name in list(self.paused):
+                self.resume(name)
         self.enabled = on
         self.log("전송 ON — 지금부터 실제로 보냅니다" if on else "전송 OFF — 감지·로그만 합니다(전송 안 함)")
         return True
@@ -1389,13 +1394,19 @@ class Engine:
         self._compose_cache[name] = c
         return c
 
-    def _rate_ok(self):
+    def resume(self, name):
+        self.paused.discard(name)
+        self._sent_times.pop(name, None)  # 안 비우면 풀자마자 또 걸림
+        self.log("'%s' 다시 보냄(한도 초과로 멈췄던 것 해제)" % name)
+
+    def _rate_ok(self, name):
         now = time.time()
-        self._sent_times = [t for t in self._sent_times if now - t < 60]
+        times = self._sent_times[name] = [t for t in self._sent_times.get(name, []) if now - t < 60]
         cap = self.s.data.get("max_sends_per_min", MAX_SENDS_PER_MIN)
-        if len(self._sent_times) >= cap:
-            self.enabled = False
-            self.log("[자동 OFF] 1분 동안 %d건을 넘게 보내려 해서 전송을 껐습니다 — 확인 후 다시 켜주세요" % cap)
+        if len(times) >= cap:
+            self.paused.add(name)
+            self.log("[멈춤] '%s'에게 1분 동안 %d건을 넘게 보내려 해서 이 사람만 멈췄습니다 — 다른 사람에게는 계속 보냅니다. "
+                     "다시 보내려면 왼쪽에서 고르고 [받기 켜기/끄기]" % (name, cap))
             return False
         return True
 
@@ -1403,8 +1414,8 @@ class Engine:
         if name in self.s.source_rooms:  # 감시하는 방에는 절대 안 보냄
             self.hold(name, text, "감시 대상 방에는 보내지 않음")
             return
-        if not self._rate_ok():
-            self.hold(name, text, "1분당 전송 한도 초과로 자동 OFF")
+        if name in self.paused or not self._rate_ok(name):
+            self.hold(name, text, "1분 전송 한도 초과로 멈춘 상태")
             return
         try:
             _, kind = find_chat_window_kind(name)
@@ -1494,7 +1505,7 @@ class Engine:
             self.guard.watch(c, place)
 
     def _record_sent(self, name, text, t0, how):
-        self._sent_times.append(time.time())
+        self._sent_times.setdefault(name, []).append(time.time())
         self.stats["sent"] += 1
         self.log("[전송·%s] → %s : %s  (%dms)" % (how, name, text, (time.perf_counter() - t0) * 1000))
 
@@ -1610,7 +1621,11 @@ def run_gui(smoke_seconds=None):
             k = len(rows_on(r)) + len(r["corp_rules"])
             corp = " +회사채(전체)" if r["corp_all"] else (" +회사채 %d조건" % k if k else "")
             closed = "" if r["name"] in titles else "  (창 닫힘)"
-            rlist.insert("end", "%s %s  [%d종목%s]%s" % ("●" if r["enabled"] else "○", r["name"], n, corp, closed))
+            paused = r["name"] in engine.paused
+            mark = "■ 멈춤" if paused else "●" if r["enabled"] else "○"
+            rlist.insert("end", "%s %s  [%d종목%s]%s" % (mark, r["name"], n, corp, closed))
+            if paused:
+                rlist.itemconfig("end", fg="#c62828", selectforeground="#ffd6d6")
         if state["sel"] in names:
             rlist.selection_set(names.index(state["sel"]))
 
@@ -1956,7 +1971,10 @@ def run_gui(smoke_seconds=None):
 
     def toggle_recipient():
         r = selected()
-        if r:
+        if r and r["name"] in engine.paused:  # 한도 초과로 멈춘 사람이면 끄지 않고 다시 보내기
+            engine.resume(r["name"])
+            refresh_rlist()
+        elif r:
             r["enabled"] = not r["enabled"]
             log("'%s' 받기 %s" % (r["name"], "켜짐" if r["enabled"] else "꺼짐"))
             save_and_refresh()
@@ -2017,9 +2035,10 @@ def run_gui(smoke_seconds=None):
                     rebuild_grid()
             except OSError:
                 pass
-        refresh_button()  # 자동 OFF(1분 한도 초과) 반영
+        refresh_button()
         s = engine.stats
-        stats_var.set("인식 %d · 전송 %d · 보류 %d · 받을 사람 없음 %d" % (s["detected"], s["sent"], s["held"], s["noone"]))
+        stats_var.set("인식 %d · 전송 %d · 보류 %d · 받을 사람 없음 %d" % (s["detected"], s["sent"], s["held"], s["noone"])
+                      + (" · ■ 한도 초과로 멈춤: " + ", ".join(sorted(engine.paused)) if engine.paused else ""))
         root.after(POLL_MS, tick)
 
     if settings.recipients:
@@ -2339,6 +2358,19 @@ def run_selftest():
         bad += 1
         print("FAIL 국고 나열/서명")
 
+    # 1분 한도는 받는 사람별(2026-12-16): 넘은 사람만 멈추고, 다른 사람은 계속, 풀면 다시 나감
+    e3 = Engine(Settings(path=os.devnull), lambda m: None, can_send=False)
+    e3.enabled = True
+    e3._sent_times = {"가": [time.time()] * MAX_SENDS_PER_MIN, "나": [time.time()] * (MAX_SENDS_PER_MIN - 1), "다": [time.time() - 61] * 200}
+    got = [e3._rate_ok("가"), e3._rate_ok("나"), e3._rate_ok("다"), sorted(e3.paused), e3.enabled]
+    e3.send("가", "26-5 61-")  # 멈춘 사람에게는 보류
+    got += [e3.stats["held"]]
+    e3.resume("가")
+    got += [e3._rate_ok("가"), sorted(e3.paused)]
+    if got != [False, True, True, ["가"], True, 1, True, []]:
+        bad += 1
+        print("FAIL 1분 한도", got)
+
     # 제외(2026-12-16 사용자: "은행채인데 신한은행은 제외, 공사채인데 발전자회사는 제외")
     for name, ex, yes, no in [
             ("은행채", "신한은행", ["28.1.15 하나은행 팔자", "28.1.15 국민은행(~e1) 팔자"], ["28.1.15 신한은행 팔자", "28.1.15 신한채 팔자", "28.1.15 신은 팔자", "신한은행(28.1.15) 팔자"]),
@@ -2453,7 +2485,7 @@ def run_selftest():
         if not ok:
             bad += 1
             print("FAIL 1:N guard", n_windows, bg_works, eng3.stats, typed3, box3, eng3._bg_mode)
-    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송 + 종목입력 + 1:N + 서명제거 + 커서되돌리기 + 채권구분 + 인포맥스등급 + 구분표 + 제외 + 두 방, failures: %d"
+    print("selftest: classify %d + rules %d + grouping + corp_attrs + routing + wait_for_text + 통안 + 백그라운드전송 + 종목입력 + 1:N + 서명제거 + 커서되돌리기 + 채권구분 + 인포맥스등급 + 구분표 + 제외 + 두 방 + 1분한도, failures: %d"
           % (len(SELFTEST_CASES), len(RULE_CASES), bad))
     return bad == 0
 
