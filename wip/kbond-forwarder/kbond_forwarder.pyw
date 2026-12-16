@@ -3,8 +3,8 @@
 케이본드 호가 전달기 — v0.4 (파일 하나, wip: 실제 전송 경로는 사용자 PC에서 확인 중)
 
 더블클릭하면 관리자 권한으로 다시 뜬 뒤(UAC '예' 1회) 제어창이 열림.
-- '[채권] 블커본드'에서 국고채·통안채·회사채 호가를, '[채권] 막무가내'에서 회사채 호가를 실시간으로 읽음
-  (2026-12-16: 공사·특은·은행채는 블커본드에도 올라와서 두 방을 같이 봄. 같은 호가는 60초 안에 한 번만 보냄).
+- '[채권] 블커본드'에서 국고채·통안채·회사채 호가를, '[채권] 막무가내'·'[채권] 레드본드'에서 회사채 호가를 실시간으로 읽음
+  (2026-12-16: 공사·특은·은행채는 블커본드에도 올라와서 두 방을 같이 봄. 같은 호가는 국고·통안 60초, 회사채 30초 안에 한 번만 보냄).
 - 받는 사람마다 체크해둔 종목/회사채 조건에 맞는 것만 그 사람과의 1:1 대화창(또는 지정한 방)에 보냄.
 
 화면
@@ -35,7 +35,7 @@
                       다 알아듣지 못하면 원문에서 수수료 표시(수반, 수10)만 빼고 보냄. 화면의 "양식 맞춰 보냄"으로 끔.
   공통: 원 발신 딜러 서명([..] (..) <..>)은 뺌.
 
-안전장치: 한 사람에게 1분에 60건을 넘기면 그 사람만 멈춤 / 감시 방에는 절대 안 보냄 / 중복 실행 차단 / 같은 사람에게 같은 내용은 60초 내 1번 /
+안전장치: 한 사람에게 1분에 60건을 넘기면 그 사람만 멈춤 / 감시 방에는 절대 안 보냄 / 중복 실행 차단 / 같은 사람에게 같은 내용은 60초(회사채 30초) 내 1번 /
 입력창에 쓰던 글 있으면 보류 / Enter 전에 입력창을 다시 읽어 확인 / type_keys 특수문자 이스케이프 /
 화면 잠금 중 실패는 보류로 기록.
 전송 뒤 케이본드가 커서를 그 창으로 가져가면 원래 치던 자리로 되돌림(설정 restore_focus=false로 끔).
@@ -63,11 +63,13 @@ MASTER_PATH = r"C:\KBond\KBondMessenger\data\msgissbondmast.txt"
 
 # 감시할 방과 그 방에서 가져올 것: "국고" = 국고채·통안채(회사채 제외), "회사채" = 회사채만, "전체"
 # 블커본드는 전부(2026-12-16 사용자: "공사, 특은, 은행채들은 블커본드 방에도 올라온다"). 두 방에 같이 올라온 것은 중복 방지로 한 번만.
-DEFAULT_SOURCES = [{"room": "[채권] 블커본드", "take": "전체"}, {"room": "[채권] 막무가내", "take": "회사채"}]
+DEFAULT_SOURCES = [{"room": "[채권] 블커본드", "take": "전체"}, {"room": "[채권] 막무가내", "take": "회사채"},
+                   {"room": "[채권] 레드본드", "take": "회사채"}]
 DEFAULT_TEST_ROOM = "[채권] Test"
 BOND_ALIASES = ["구구통", "구삼통", "통당", "구통", "삼통", "통딱", "국딱", "국당", "국전"]  # 긴 이름 먼저. 국당·국전은 2026-12-16 추가
 POLL_MS = 300
 DEDUP_SEC = 60
+DEDUP_CORP_SEC = 30  # 회사채(크레딧)는 보내는 문구가 같으면 30초(2026-12-16 사용자)
 # 받는 사람 한 명에게 1분에 이보다 많이 보내려 하면 그 사람만 멈춤 (설정 max_sends_per_min으로 조정)
 # 처음엔 전체 합쳐 30건에 전송 OFF였는데, 받는 사람이 늘면서 정상적인 양에도 자주 꺼져서 바꿈(2026-12-16 사용자 승인).
 MAX_SENDS_PER_MIN = 60
@@ -1530,6 +1532,11 @@ class Settings:
                     src["take"] = "전체"
                     log("'%s' 방에서 회사채 호가도 읽기로 바꿈" % src["room"])
             self.data["sources_ver"] = 2
+        if self.data["sources_ver"] < 3:  # 레드본드 방도 읽기(2026-12-16 사용자, 한 번만)
+            if DEFAULT_SOURCES[2]["room"] not in self.source_rooms:
+                self.data["sources"].append(dict(DEFAULT_SOURCES[2]))
+                log("'%s' 방에서도 회사채 호가를 읽기로 함" % DEFAULT_SOURCES[2]["room"])
+            self.data["sources_ver"] = 3
         for r in self.data["recipients"]:
             r.setdefault("enabled", True)
             r.setdefault("bonds", [])
@@ -1756,11 +1763,12 @@ class Engine:
                 if item["corp"] and self.s.data.get("corp_format", True):
                     text = tidy_corp(text)
                     key = ("회사채", corp_key(text))
+                wait = self.s.data.get("dedup_corp_sec", DEDUP_CORP_SEC) if item["corp"] else dedup
                 for name in targets:
                     if not replay:
                         k = (name,) + key
                         last = self.recent.get(k)
-                        if last is not None and time.time() - last < dedup:
+                        if last is not None and time.time() - last < wait:
                             continue
                         self.recent[k] = time.time()
                     if self.enabled and not replay:
@@ -1999,7 +2007,7 @@ def run_gui(smoke_seconds=None):
     allf = tk.Frame(right)
     allf.pack(fill="x")
 
-    corpf = tk.LabelFrame(right, text="회사채 (막무가내 + 블커본드 방)", font=BOLD)
+    corpf = tk.LabelFrame(right, text="회사채 (블커본드 + 막무가내 + 레드본드 방)", font=BOLD)
     corpf.pack(side="bottom", fill="x", pady=(6, 0))
     area = tk.Frame(right)
     area.pack(fill="both", expand=True)
@@ -2856,6 +2864,25 @@ def run_selftest():
             or n_direct != [0.0] * 3 or len(sent6) != 6 or not any("늦은 것" in x for x in log6) or e6.outbox["1:N 대화"]:
         bad += 1
         print("FAIL 1:N 간격", sent6, log6, e6.outbox)
+
+    # 중복 간격: 회사채 30초, 국고채 60초. 방이 달라도, 쓴 모양이 달라도 보내는 문구가 같으면 같은 것
+    st7, log7, keep_time, clk = Settings(path=os.devnull), [], time.time, [1000.0]
+    st7.data["recipients"] = [{"name": "가", "enabled": True, "bonds": ["26-5"], "corp_all": True, "corp_unrated": False, "corp_rules": [], "corp_rows": {}}]
+    e7 = Engine(st7, log7.append, can_send=False)
+    try:
+        time.time = lambda: clk[0]
+        for at, body, take in [(0, "28.1.15 가나은행 (민3.9 끝.5) 팔자", "전체"), (0, "26-5 55+", "전체"), (29, "28.1.15(토) 가나은행(민3.9, 끝전0.5) 팔자 (수반)", "회사채"),
+                               (31, "28.1.15 가나은행 (민3.9 끝.5) 팔자", "회사채"), (31, "26-5 55+", "전체"), (61, "26-5 55+", "전체")]:
+            clk[0] = 1000.0 + at
+            e7.handle_lines(["나 (09:00:00) : " + body], take)
+            log7.append(at)
+    finally:
+        time.time = keep_time
+    got = [x if isinstance(x, int) else x.split(" : ", 1)[1] for x in log7]
+    quote = "28.1.15(토) 가나은행 민 3.9% (끝.5) 팔자"
+    if got != [quote, 0, "26-5 55+", 0, 29, quote, 31, 31, "26-5 55+", 61]:
+        bad += 1
+        print("FAIL 중복 간격", got)
 
     # 두 방 같이 보기(2026-12-16): 블커본드의 회사채도 읽고, 두 방에 같이 올라온 호가는 한 번만
     logs = []
