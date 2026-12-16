@@ -539,7 +539,7 @@ def corp_attrs(msg):
 # ════════════════════════════════════════════════════════════════════
 _WD = "월화수목금토일"
 _FMT_DATE = r"(?<![\d.])(\d{2})([. /])\s?(\d{1,2})\2\s?(\d{1,2})(?!\d)\.?"
-_FMT_SKIP_RE = re.compile(r"교체|팔고|사고|유사|이내|거나|내외|(?<![A-Za-z])C[PD](?![A-Za-z])|[시씨]디|시피|전단채|관심", re.I)
+_FMT_SKIP_RE = re.compile(r"교체|팔고|사고|유사|이내|거나|내외|(?<![A-Za-z])C[PD](?![A-Za-z]|\s?FRN)|[시씨]디|시피|전단채|관심", re.I)
 _FMT_NAMES = [(re.compile(r"^(?:%s)(?![가-힣A-Za-z])" % a, re.I), b) for a, b in [
     (r"(?:KB|케이비)\s?(?:국민)?(?:카드|카)|국민카드|(?:KB|케이비)?\s?국카", "케이비국민카드"), (r"(?:KB|케이비)\s?캐(?:피탈)?", "케이비캐피탈"),
     (r"(?:IBK|아이비케이)\s?캐(?:피탈)?", "아이비케이캐피탈"), (r"(?:NH|엔에이치)?\s?농협?\s?캐(?:피탈)?", "엔에이치농협캐피탈"),
@@ -553,7 +553,8 @@ _FMT_NAME_RE = re.compile(
     r"(제?\d{1,4}회\d{4}-\d{1,3}|제?\d{1,4}회?(?:-\d{1,4}){0,2}(?:\(\d-\d{1,2}\))?|" + _RATE0 + r"[A-Za-z]{1,2}\d{1,3})?(?![\d.%억])"
     r"((?:\s?\((?:\d-\d{1,2}|사|녹|지|할|변|후|은행|중앙회|지주보증|은행보증|HUG보증|변고정|FRN|녹색|지속|상|상/후|이)\))*)")
 _FMT_NOTES = [(re.compile(a, re.I), b) for a, b in [
-    (r"변\s?/?\s?고정|(?<=/)변(?=\s*\))", "변고정"), (r"(?<![A-Z])FRN", "FRN"), (r"ESG", "ESG"), (r"RW\s?A?\s?0%?", "RW0"), (r"자투리|자툴", "자투리"),
+    (r"(?:변|FRN)\s?/?\s?고정|(?<=/)변(?=\s*\))", "변고정"), (r"CD\s?FRN", "CD FRN"), (r"(?<![A-Z])FRN", "FRN"), (r"이자\s?있음", "이자있음"),
+    (r"(?<![가-힣])이표(?![가-힣])", "이표"), (r"(?<=\()할(?=\s?[,/])", "할인"), (r"ESG", "ESG"), (r"RW\s?A?\s?0%?", "RW0"), (r"자투리|자툴", "자투리"),
     (r"은행보증", "은행보증"), (r"HUG\s?보증", "HUG보증"), (r"지주보증", "지주보증"), (r"이자지급", "이자지급"),
     (r"동통", "동통"), (r"(?<![가-힣])동(?![가-힣])", "동"), (r"거래\s?후", "거래후"), (r"마지막", "마지막"), (r"추가", "추가")]]
 
@@ -586,7 +587,7 @@ def _fmt_numbers(t):
     t = re.sub(r"(?<![A-Za-z0-9])(A{1,3}|BBB)0(?!\d)|RW\s?A?\s?0%?|휴\s?\d", " ", t, flags=re.I)
     t = re.sub(r"(?<=[가-힣])\.(?=\d\.\d)", " ", t)
     t = re.sub(r"\.{2,}(?=\d{2}(?![\d.]))", " .", t)
-    t = re.sub(r"(끝\s?전?\s?[:.]?\s?)(?=\d\d(?![\d.]))", r"끝 .", t)
+    t = re.sub(r"(끝\s?전?\s?[:.]?\s?)(?=\d\d?(?![\d.]))", r"끝 .", t)
     return sorted(re.sub(r"^0+(?=\.)", "", x) for x in re.findall(r"\d*\.\d+|\d+", t))
 
 
@@ -601,12 +602,96 @@ def format_corp(t):
     return _format_corp(t)[0]
 
 
+# 자주 나오는 오타·줄임(2026-12-16 실제 글, 같은 종목의 다른 글과 대조해 확인한 것만)
+_FMT_FIXES = [(re.compile(a), b) for a, b in [
+    (r"긑", "끝"), (r"休", "휴"), (r"(끝\s?전?)\s?[/.]\s+(?=\d)|(끝\s?전?)\s?/(?=\d)", r"\1\2."),       # "끝 . 91", "끝/5"
+    (r"((?<![가-힣])민\s?평?\s?[.:~]?\s?)([2-6])(\d{3})(?![\d.])", r"\1\2.\3"),                        # "민3729"
+    (r"((?<![가-힣])민\s?평?\s?[.:~]?\s?\d)(?:\.\.|/)(\d{3})(?!\d)", r"\1.\2"),                     # "민 3..587", "민 4/023"
+    (r"((?<![가-힣])민\s?평?\s?[.:~]?\s?\d\.\d{3})\.(\d{1,2})(?!\d)", r"\1 .\2"),                   # "민3.991.7"
+    (r"((?<![가-힣])민\s?평?\s?[.:~]?\s?\d\.\d{2,3}%?)(?:\s*,\s*|\s+)(\d{1,2})(?=\s*,?\s*(?:평일|[월화수목금토일](?![가-힣])|\)))", r"\1 .\2"),  # "민3.913 7 일"
+    (r"(?<![가-힣])표(?:면?금?리)?\s?(?=\d\.\d+\s?%)", "쿠폰"), (r"(팔자|사자)동(?![가-힣])", r"\1 동"), (r"민평팔$", "민평팔자"),
+    (r"파르나스\s호텔", "파르나스호텔"), (r"^\[?(?:자투리|자툴)\]?\s*(.+)$", r"\1 자투리"),
+    (r"연휴\s?만기|(?<=[,\s])휴일(?=\))", "휴")]]
+_FMT_SPREAD = r"(?:(?<![\dA-Za-z])\d{1,2}\s?M?\s?)?(?:CD|KOFR)(?:\s?91)?\s?\+\s?\d{1,3}(?:\.\d+)?(?![\d.])\s?(?:bps?|빕)?\s?(?:수준)?"
+
+
+def _fix_typos(t):
+    for rx, b in _FMT_FIXES:
+        t = rx.sub(b, t)
+    if not re.search(r"(?<![가-힣])민\s?평?\s?[.:~]*\s?\d", t):  # "한전(3.679 끝전 0.61)": 끝전 바로 앞 금리는 민평
+        t = re.sub(r"(?<![\d.+\-원자더버~=])(?<![원자더버]\s)(\d\.\d{2,3}\s?%?\s*[,/]?\s*(?:끝|0?\.\d{1,2}(?!\d)))", r"민\1", t, count=1)
+    return t
+
+
 def _format_corp(t):
     """-> (정리한 문구 또는 None, 못 한 이유)"""
-    t = strip_fee(t)
+    t = _fix_typos(strip_fee(t))
+    m = re.search(r"(?:팔자|사자)[^()]*?(\s*\(((?:[가-힣]+\s)?교체도?\s?가능)\)|\s+(교체도?\s?가능))$", t)  # "팔자 (교체가능)"
+    if m:
+        out, why = _format_one(t[:m.start(1)])
+        out = out and out + " (%s)" % (m[2] or m[3])
+    else:
+        out, why = _format_swap(t) or _format_two_way(t) or _format_one(t)
+    if out and _fmt_numbers(out) != _fmt_numbers(t):  # 마지막 안전장치
+        return None, "숫자 대조 안 맞음: %s / %s" % (_fmt_numbers(t), _fmt_numbers(out))
+    return out, why
+
+
+def _format_swap(t):
+    """예: "하나금융지주62-2 (…) 팔고 유사만기 사자", "… / 유사만기 발전채 교체": 앞 종목만 정리하고 뒤는 쓴 그대로"""
+    m = re.search(r"\s*(?:팔자\s*)?(팔고|사고)[\s,]*(.*(?:팔자|사자|교체?).*)$", t)
+    if m:
+        verb, rest = m[1], m[2]
+    else:
+        m = re.search(r"[\s/]*((?:비슷|유사|동일)\s?만기.*교체.*)$", t)
+        if not m:
+            return None
+        verb, rest = "/", m[1]
+    if re.search(_FMT_DATE, rest):
+        return None
+    out, why = _format_one(t[:m.start()], side=verb)
+    return (out + " " + rest if out else None), why
+
+
+def _format_two_way(t):
+    """예: "+1원 팔자 3.55% / -0.5원 사자 3.823%" -> "팔자 +1원 3.55% / 사자 -0.5원 3.823%" 로"""
+    m = re.search(r"^(.*(?:팔자|사자|매도|매수)[^/]*?)\s*/{1,2}\s*([^/]*(?:팔자|사자|매도|매수)[^/(]*)(\([^()]*민[^()]*\))?\s*$", t)
+    if not m:
+        return None
+    right, _ = _format_one("28.1.3 가나 " + m[2], rate=False)
+    r = re.match(r"28\.1\.3\(월\) 가나 ((팔자|사자)(?: .*)?)$", right or "")
+    left, why = _format_one(m[1] + " " + (m[3] or ""))
+    if not r or not left or (" %s" % r[2]) in left:
+        return None
+    return left + " / " + r[1], why
+
+
+def split_corp(t):
+    """한 글에 종목이 여럿이면 종목별로 나눔. 전부 양식으로 정리될 때만, 아니면 [t]."""
+    dates = list(re.finditer(_FMT_DATE, t))
+    if len(dates) < 2:
+        return [t]
+    if not re.search(r"[가-힣A-Za-z]", t[:dates[0].start()]):  # 날짜로 시작하는 글
+        cuts = [m.start() for m in dates] + [len(t)]
+        parts = [t[a:b] for a, b in zip(cuts, cuts[1:])]
+    else:
+        parts = re.split(r"(?<=팔자)\s+|(?<=사자)\s+|(?<=매도)\s+|(?<=매수)\s+", t)
+    parts = [x.strip() for x in parts]
+    return parts if len(parts) == len(dates) and all(format_corp(x) for x in parts) else [t]
+
+
+def known_bond(t, day):
+    """그 날 만기인 그 종목이 인포맥스 목록에 있는지 — 요일만 잘못 적은 글인지 확인용"""
+    issuer, series = quote_issuer(t)
+    return len(issuer) >= 2 and any((b[0] == issuer or (len(issuer) >= 4 and (b[0].endswith(issuer) or issuer.endswith(b[0]))))
+                                    and (not series or b[1].split("-")[0] == series.split("-")[0]) for b in RATINGS.by_mat.get(day.isoformat(), []))
+
+
+def _format_one(t, side=None, rate=True):
+    fixed_side = side
     if len(re.findall(_FMT_DATE, t)) != 1:
         return None, "만기 0개/2개 이상"
-    if _FMT_SKIP_RE.search(t):
+    if _FMT_SKIP_RE.search(re.sub(_FMT_SPREAD, " ", t, flags=re.I)):
         return None, "교체·CP 등"
     x = re.sub(r"^[.*\s]+", "", t)
     m = re.search(_FMT_DATE, x)
@@ -627,14 +712,15 @@ def _format_corp(t):
         return m
 
     inner, notes, price = [], [], []
-    code = take(r"\(?\s?(?:KR)?~\s?([A-Z]{1,2}\d{1,2}|\d[A-Z]\d{1,2}|\d{2}(?=[\s)]))(?![\d.])\s?\)?")
+    spread = take(_FMT_SPREAD)  # 변동금리 가산: KOFR+34bp, 3MCD+37
+    code = take(r"\(?\s?(?:KR)?~\s?([A-Z]{1,3}\d{1,2}|\d[A-Z]\d{1,2}|\d{2}(?=[\s)]))(?![\d.])\s?\)?")
     code = code or take(r"\(\s?(?:KR)?" + _RATE0 + r"([A-Z]{1,3}\d{1,2})\s?\)")
     isin = take(r"KR[0-9A-Z]{10}(?![0-9A-Z])")
     while True:
         wd = take(r"(?<![가-힣])([%s])(?:욜|요일)?(?=\s*(?:[)/,¦\].]|\s|$))" % _WD)
         if not wd:
             break
-        if wd[1] != _WD[day.weekday()]:
+        if wd[1] != _WD[day.weekday()] and not known_bond(t, day):
             return None, "요일이 날짜와 다름"
     while take(r"(?<![가-힣])(?:평일|휴\s?\d?|대체|만기)(?![가-힣])"):
         pass
@@ -661,8 +747,6 @@ def _format_corp(t):
 
     mp = take(r"(?<![가-힣])민\s?평?\s?[.:~]{0,2}\s?~?\s?(\d\.\d{1,3})(?!\d)\s?%?")
     tail = take(r"끝\s?전?\s?:?\s?(0?\.\d{1,3}|\d{1,2})(?!\d|\.\d)\s?원?")
-    if tail and "." not in tail[1] and len(tail[1]) < 2:
-        return None, "끝전 애매"
     rating = take(r"(?<![A-Za-z0-9])(AAA|AA[+\-0]?|A[+\-0]|BBB[+\-0]?)(?![A-Za-z0-9])") or take(r"(?<=[\s,/(])(A)(?=\s*[)¦,/])")
     code = code or take(r"(?<![A-Za-z0-9+\-])" + _RATE0 + r"([A-Z]{1,2}\d{2})(?![A-Za-z0-9])")  # "(민3.895 끝전.90 G45)"
     if mp and not tail:
@@ -694,7 +778,7 @@ def _format_corp(t):
         return None, "금리 여러 개"
     m = take(r"(?<![\d.+])(?:->|[=~→>])*\s?(?<![+\-])(\d\.\d{2,4}(?!\d)|\d\.\d(?=\s?%))\s?%?")
     # "한전(3.679 끝전 0.61) 팔자"는 민평인지 호가인지 모름. "+2원 3.82 팔자"처럼 호가 바로 뒤 금리만 인정
-    at = re.search(r"[+\-]\s?\d+(?:\.\d+)?\s?원|언더|오버|오바", t)
+    at = re.search(r"[+\-]\s?\d+(?:\.\d+)?\s?원|언더|오버|오바|(?<![가-힣])민\s?평?\s?(?:팔자|사자)", t)
     if m and not mp and (tail or rating or not at or t.find(m[1]) < at.start()):
         return None, "민평 없는 금리"
     if m:
@@ -706,7 +790,9 @@ def _format_corp(t):
     if m:
         side.append("팔자" if m[1] == "-" else "사자")
         x = x[:m.start()]
-    sides = {{"매도": "팔자", "매수": "사자"}.get(a, a) for a in side}
+    if fixed_side:
+        side = []
+    sides = {fixed_side} if fixed_side else {{"매도": "팔자", "매수": "사자"}.get(a, a) for a in side}
     if len(sides) != 1:
         return None, "방향 불명확"
     rest = re.sub(r"[¦\s()\[\]/,.%:;~|…\\*<>=→]", "", x)
@@ -715,11 +801,13 @@ def _format_corp(t):
 
     if tail:
         inner.append("끝." + tail[1].split(".")[-1])
-    r = rating[1].upper() if rating else fill_rating(t)
+    r = rating[1].upper() if rating else fill_rating(t) if rate else None
     if r:
         inner.append(r + "0" if r in ("AA", "A", "BBB") else r)
     if coupon:
         inner.append("쿠폰" + coupon[1])
+    if spread:
+        inner.append(re.sub(r"bps?|빕|수준|\s", "", spread[0], flags=re.I).upper() + "bp")
     parts = ["%d.%d.%d(%s)" % (day.year - 2000, day.month, day.day, _WD[day.weekday()]),
              name + suffix + ("(~%s)" % code[1].upper() if code else "") + ("(%s)" % isin[0] if isin else "")]
     if mp:
@@ -730,10 +818,7 @@ def _format_corp(t):
     if qty:
         parts.append(qty[1] + "억")
     parts += notes
-    out = " ".join(parts)
-    if _fmt_numbers(out) != _fmt_numbers(t):  # 마지막 안전장치
-        return None, "숫자 대조 안 맞음: %s / %s" % (_fmt_numbers(t), _fmt_numbers(out))
-    return out, None
+    return " ".join(parts), None
 
 
 def _collapse(s):
@@ -1564,7 +1649,7 @@ class Engine:
     def handle_lines(self, lines, take, replay=False):
         dedup = self.s.data.get("dedup_sec", DEDUP_SEC)
         for mm in group_messages(lines):
-            for item in classify(mm["body"]):
+            for item in self.items_of(mm["body"]):
                 if not source_takes(take, item):
                     continue
                 self.stats["detected"] += 1
@@ -1589,6 +1674,15 @@ class Engine:
                         self.send(name, text)
                     else:
                         self.log("[OFF·%s] → %s : %s" % (item["kind"], name, text))
+
+    def items_of(self, body):
+        for item in classify(body):
+            parts = split_corp(item["text"]) if item["corp"] and self.s.data.get("corp_format", True) else [item["text"]]
+            if len(parts) == 1:
+                yield item
+            else:  # 한 글에 여러 종목: 종목마다 조건을 따로 봄
+                for x in parts:
+                    yield _item(item["kind"], x, ("회사채", corp_key(x)), corp=True, attrs=corp_attrs(x))
 
     def hold(self, name, text, reason):
         self.stats["held"] += 1
@@ -2590,11 +2684,21 @@ def run_selftest():
             ("27.9.6 국카414-2(사) +3원 3.956 팔자", "27.9.6(월) 케이비국민카드414-2(사) 팔자 +3원 3.956%"),
             ("27.9.6 가나카드414(3.956) +3원 팔자", "27.9.6 가나카드414(3.956) +3원 팔자"),
             # 아래는 원문 그대로(수수료 표시만 뺌)
-            ("27.1.25 가나전력(3.679 끝전 0.61) 팔자 수반", "27.1.25 가나전력(3.679 끝전 0.61) 팔자"),
             ("27.1.26(수) 가나카드1 (민3.9) 팔자", "27.1.26(수) 가나카드1 (민3.9) 팔자"),  # 요일이 틀림(화)
-            ("28.7.24 가나카드1 (민3.9) +2원 팔자 / +1원 사자 (수10)", "28.7.24 가나카드1 (민3.9) +2원 팔자 / +1원 사자"),
+            ("28.7.24 가나카드1 (민3.9) -1.5원 3.764/-2.5원 사자 3.822% (수10)", "28.7.24 가나카드1 (민3.9) -1.5원 3.764/-2.5원 사자 3.822%"),
             ("28.7.24 가나카드1 (민3.9) 팔자 5월물 관심", "28.7.24 가나카드1 (민3.9) 팔자 5월물 관심"),
-            ("28.7.24 가나카드1 (민3.9) 팔고 2년 카드 사자", "28.7.24 가나카드1 (민3.9) 팔고 2년 카드 사자")]:
+            ("28.7.24 가나은행 (민3.9) 팔자 (3년 테이블 3.901)", "28.7.24 가나은행 (민3.9) 팔자 (3년 테이블 3.901)"),
+            # 공사·특은·은행·지주에서 자주 안 맞던 글(2026-12-16 사용자)
+            ("27.1.25 가나전력(3.679 끝전 0.61) 팔자 수반", "27.1.25(월) 가나전력 민 3.679% (끝.61) 팔자"),
+            ("가나금융지주 (31.10.23 평일 민3.943 끝4원) 팔자", "31.10.23(목) 가나금융지주 민 3.943% (끝.4) 팔자"),
+            ("27.2.5 중금(변) 팔자 (민3.796, 끝.52, KOFR+34bp)", "27.2.5(금) 중금(변) 민 3.796% (끝.52, KOFR+34bp) 팔자"),
+            ("27.1.15 중금채(이표,GF14) 민3.602,끝전0.49 팔자 100억", "27.1.15(금) 중금채(~GF14) 민 3.602% (끝.49) 팔자 100억 이표"),
+            ("32.7.11 가나철도 (민3.913 7 일) 언더2 팔자", "32.7.11(일) 가나철도 민 3.913% (끝.7) 팔자 언더2"),
+            ("28.5.27(토) 가나전력846 팔자 (민 3975)", "28.5.27(토) 가나전력846 민 3.975% 팔자"),
+            ("27.2.12 산금 (민3.654, 끝.28) -1원팔자 3.734% (수반) /-2.5원사자 3.828%", "27.2.12(금) 산금 민 3.654% (끝.28) 팔자 -1원 3.734% / 사자 -2.5원 3.828%"),
+            ("29.5.9 가나금융지주62-2 (민3.990 끝0.91 수 AAA) 팔고 2년내외 회사채 사자", "29.5.9(수) 가나금융지주62-2 민 3.990% (끝.91, AAA) 팔고 2년내외 회사채 사자"),
+            ("29.11.9(금) 가나발전82-2 (민4.047% AAA) / 유사만기 발전채 교체", "29.11.9(금) 가나발전82-2 민 4.047% (AAA) / 유사만기 발전채 교체"),
+            ("28.2.10(목) 가나카드2 (민4.023 끝.23) 언더 2 팔자 (교체가능)", "28.2.10(목) 가나카드2 민 4.023% (끝.23) 팔자 언더2 (교체가능)")]:
         if tidy_corp(txt) != exp:
             bad += 1
             print("FAIL 회사채 양식", txt, "|", tidy_corp(txt), "|", _format_corp(txt)[1])
@@ -2608,7 +2712,9 @@ def run_selftest():
             ("28.4.18(화) 가나캐피탈228-3 (민4.5 끝.7 A-) 팔자", "28.4.18(화) 가나캐피탈228-3 민 4.5% (끝.7, A-) 팔자"),  # 적힌 등급이 먼저
             ("27.3.9(화) 산금E88 (민3.9) 팔자", "27.3.9(화) 산금(~E88) 민 3.9% 팔자"),  # 특은채: 안 넣음
             ("27.9.9 처음보는회사1 (민3.9) 팔자", "27.9.9(목) 처음보는회사1 민 3.9% 팔자"),  # 모르면 안 넣음
-            ("28.4.18(화) 가나캐피탈228-3 (민4.5) +2원 팔자 / +1원 사자", "28.4.18(화) 가나캐피탈228-3 (민4.5) +2원 팔자 / +1원 사자")]:
+            ("28.4.18(화) 가나캐피탈228-3 (민4.5) +2원 팔자 / +1원 사자", "28.4.18(화) 가나캐피탈228-3 민 4.5% (A+) 팔자 +2원 / 사자 +1원"),
+            ("28.4.18(수) 가나캐피탈228-3 (민4.5) 팔자", "28.4.18(화) 가나캐피탈228-3 민 4.5% (A+) 팔자"),  # 그 날 만기인 종목이 있으면 요일만 고침
+            ("28.4.18(수) 가나캐피탈999-3 (민4.5) 팔자", "28.4.18(수) 가나캐피탈999-3 (민4.5) 팔자")]:
         if tidy_corp(txt) != exp:
             bad += 1
             print("FAIL 등급 채우기", txt, "|", tidy_corp(txt))
@@ -2624,6 +2730,15 @@ def run_selftest():
         if [x.split(" : ", 1)[1] for x in logs] != exp:
             bad += 1
             print("FAIL 양식 전달", on, logs)
+
+    # 한 글에 여러 종목 -> 종목별로 나눠 조건을 따로 봄
+    logs = []
+    st5 = Settings(path=os.devnull)
+    st5.data.update(recipients=[{"name": "가", "enabled": True, "bonds": [], "corp_all": False, "corp_unrated": False, "corp_rules": [], "corp_rows": {"특은채": {"on": True}}}])
+    Engine(st5, logs.append, can_send=False).handle_lines(["딜러1 (09:00:01) : 27.3.24 산금(FRN) 팔자 (민 3.59 끝.00) 27.10.21 가나카드1 팔자 (민 3.836)"], "회사채")
+    if [x.split(" : ", 1)[1] for x in logs] != ["27.3.24(수) 산금(FRN) 민 3.59% (끝.00) 팔자"]:
+        bad += 1
+        print("FAIL 여러 종목 나누기", logs)
 
     # 1분 한도는 받는 사람별(2026-12-16): 넘은 사람만 멈추고, 다른 사람은 계속, 풀면 다시 나감
     e3 = Engine(Settings(path=os.devnull), lambda m: None, can_send=False)
