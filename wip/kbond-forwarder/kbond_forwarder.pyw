@@ -13,7 +13,8 @@
   "(창 닫힘)"이면 그 사람 1:1 창을 열어둬야 보낼 수 있음.
 - 오른쪽 위: 국고채·통안채 체크박스. 목록 = 케이본드 종목마스터(msgissbondmast.txt, 매일 아침 갱신)의
   만기 안 된 국고채 + 별칭(통당, 국당, 국전…). 새로 추가한 사람은 전부 해제 상태로 시작(사용자 결정).
-- 오른쪽 아래: 회사채 구분표. 공사채(전체/RW 제로/발전자회사) · 특은채 · 은행채 · 여전채(전체/카드/캐피탈) · 조건부자본증권.
+- 오른쪽 아래: 회사채 구분표. 공사채(전체/RW 제로/발전자회사) · 특은채 · 은행채 · 여전채(전체/카드/캐피탈) · 조건부자본증권,
+  그리고 일반채권이 아닌 단기물 전단채 · CP · CD · 예담(각각 따로. 다른 줄과 "전부 보냄"에는 안 섞임).
   줄을 체크하면 받고, 만기("28.1"~"28.6", 한쪽만 써도 됨)·등급·발행사 칸을 채우면 그만큼 좁혀짐.
   한 줄 안은 모두 만족(AND), 여러 줄은 하나라도 맞으면(OR). 발행사 칸은 줄임말도 알아봄(국민카드 = 국카).
   제외 칸: 회사 이름(줄임말 포함)이나 구분(발전자회사, RW 제로, 카드…), 호가에 적힌 말(지주보증, FRN…)을 쉼표로. 걸리면 그 줄로는 안 보냄.
@@ -505,6 +506,7 @@ MSG_DATE_RE = re.compile(r"(?<![\d.])(?P<y>\d{2})\.(?P<m>\d{1,2})\.\d{1,2}(?!\d)
                          r"|(?<!\d)(?<!\d\s)(?P<y2>\d{2}) (?P<m2>\d{2}) \d{2}(?!\s?\d)")
 MD_DATE_RE = re.compile(r"(?<![\d/\-])\d{1,2}/\d{1,2}(?![\d/\-])")  # "18-10/25-10 사자"(국고채 종목 나열)는 날짜가 아님
 CORP_DIR_RE = re.compile(r"사자|팔자|매도|매수|팔거나|사거나|교체|[+\-]$")
+SHORT_DIR_RE = re.compile(CORP_DIR_RE.pattern + r"|추팔|추사")
 CONFIRM_MARK = "ㅎㅈ"
 _SIGN = {"+": "+", "사자": "+", "사고": "+", "사는": "+", "-": "-", "팔자": "-", "팔고": "-", "파는": "-"}
 _SWITCH_ONLY = {"사고", "사는", "팔고", "파는"}
@@ -520,6 +522,8 @@ def norm_rating(s):
 
 def corp_attrs(msg):
     """회사채 메시지 -> {"ym": (2028, 3) 또는 None, "rating": "AA-" 또는 None}"""
+    if short_types(msg):
+        return {"ym": short_ym(msg), "rating": None}  # A1·A2 같은 단기등급은 채권 등급과 다름
     ym = None
     m = MSG_DATE_RE.search(msg)
     if m:
@@ -667,7 +671,7 @@ def _format_two_way(t):
 
 
 def split_corp(t):
-    """한 글에 종목이 여럿이면 종목별로 나눔. 전부 양식으로 정리될 때만, 아니면 [t]."""
+    """한 글에 종목이 여럿이면 종목별로 나눔. 전부 양식으로 정리되거나 단기물(원문대로)일 때만, 아니면 [t]."""
     dates = list(re.finditer(_FMT_DATE, t))
     if len(dates) < 2:
         return [t]
@@ -677,7 +681,7 @@ def split_corp(t):
     else:
         parts = re.split(r"(?<=팔자)\s+|(?<=사자)\s+|(?<=매도)\s+|(?<=매수)\s+", t)
     parts = [x.strip() for x in parts]
-    return parts if len(parts) == len(dates) and all(format_corp(x) for x in parts) else [t]
+    return parts if len(parts) == len(dates) and all(format_corp(x) or (short_types(x) and SHORT_DIR_RE.search(x)) for x in parts) else [t]
 
 
 def known_bond(t, day):
@@ -691,7 +695,7 @@ def _format_one(t, side=None, rate=True):
     fixed_side = side
     if len(re.findall(_FMT_DATE, t)) != 1:
         return None, "만기 0개/2개 이상"
-    if _FMT_SKIP_RE.search(re.sub(_FMT_SPREAD, " ", t, flags=re.I)):
+    if short_types(t) or _FMT_SKIP_RE.search(re.sub(_FMT_SPREAD, " ", t, flags=re.I)):
         return None, "교체·CP 등"
     x = re.sub(r"^[.*\s]+", "", t)
     m = re.search(_FMT_DATE, x)
@@ -894,7 +898,8 @@ def classify(msg):
             return [_item("통안", orig, ("통안", orig), list(dict.fromkeys(msb)))]
         return []  # "27.12.1통 호가 잇나여?" 같은 질문
 
-    if (MSG_DATE_RE.search(msg) or MD_DATE_RE.search(msg)) and CORP_DIR_RE.search(msg):  # 7)
+    if (((MSG_DATE_RE.search(msg) or MD_DATE_RE.search(msg)) and CORP_DIR_RE.search(msg))  # 7)
+            or (short_types(msg) and short_dated(msg) and SHORT_DIR_RE.search(msg))):
         return [_item("회사채", orig, ("회사채", corp_key(orig)), corp=True, attrs=corp_attrs(orig))]
     return []
 
@@ -977,10 +982,52 @@ BANK_RE = re.compile(
     r"(?<!저축)(?<!상호)은행(?!\s*(?:보증|지주|연합))|스탠다드차타드|SC제일|씨티|(?:아이엠|iM|케이|카카오|토스)\s?뱅크"
     r"|" + _B + r"(?:국민|신한|우리|하나|KB국민|부산|대구|경남|광주|전북|제주)채" + r"|" + _B + r"(?:국은|신은|하은|부은|대은|경은|광은|전은|제은)(?![가-힣])"
     r"|" + _B + r"국민(?=\s*(?:\d|$|\s))", re.I)
-_CD_RE = re.compile(r"(?<![A-Za-z])CD(?!\s*(?:FRN|\+|91|금리))|[시씨]디", re.I)
 COCO = "조건부자본증권"
-SECTORS = ["공사채 전체", "RW 제로", "발전자회사", "특은채", "은행채", "여전채 전체", "카드채", "캐피탈채", COCO]
-# 여전채(2026-12-16): 카드사 + 캐피탈·할부·리스. 줄임말(국카, 현카, 메리츠캐…) 포함, CP·전단채·유동화는 채권이 아니라 뺌.
+# 일반채권이 아닌 단기물(2026-12-16 사용자: "전단채, 예담, CD, CP는 따로 분류"). 여기 걸리면 공사채·은행채·여전채 등에는 안 들어감.
+# 예담(예금담보 유동화)은 CP나 전단채로 발행돼도 예담으로만 봄. "CD FRN", "3MCD+37"은 변동금리채라 CD가 아님.
+SHORT = ["전단채", "CP", "CD", "예담"]
+_SHORT_RES = {
+    "예담": re.compile(r"예담(?:채|대)?|예금\s?담보|정기\s?예금", re.I),
+    "전단채": re.compile(r"전단채|전단(?![지계])|전자단기사채|단기사채|(?<![A-Za-z])(?:AB)?STB(?![A-Za-z])|KRZS(?=[0-9A-Z]{8})", re.I),
+    "CP": re.compile(r"(?<![A-Za-z])(?:AB)?CP(?![A-Za-z])|[시씨]피(?![드엔앤])|기업어음", re.I),
+    "CD": re.compile(r"(?<![A-Za-z])CD(?![A-Za-z])(?!\s*(?:FRN|\+|91|금리|변동|연동))|[시씨]디(?!즈)|양도성\s?예금|KRZE(?=[0-9A-Z]{8})", re.I)}
+_SHORT_DATE_RE = re.compile(r"(?<![\d./])(\d{2})([./])(\d{1,2})\2(\d{1,2})(?![\d/])")  # 27.1.22, 27/1/22
+_SHORT_MD_RE = re.compile(r"^[^0-9A-Za-z가-힣]*(1[0-2]|0?[1-9])[./](3[01]|[12]\d|0?[1-9])(?![\d./%])|(?<![\d/.\-])(1[0-2]|0?[1-9])/(3[01]|[12]\d|0?[1-9])(?![\d/\-])")
+
+
+def short_types(text):
+    """-> {"CP"} 등. "하나은행 팔고 CP 사자"처럼 교체면 앞 종목으로 봄."""
+    t = re.split(r"팔고|사고", text)[0]
+    t = re.sub(_FMT_SPREAD, " ", t if t.strip() else text, flags=re.I)
+    if _SHORT_RES["예담"].search(t):
+        return {"예담"}
+    out = {k for k in ("전단채", "CP") if _SHORT_RES[k].search(t)}
+    # 민평이나 FRN이 적힌 글의 괄호 안 "CD"는 변동금리 기준을 적은 것
+    if _SHORT_RES["CD"].search(strip_parens(t) if re.search(r"민\s?평?\s?[.:]?\s?\d|FRN", t, re.I) else t):
+        out.add("CD")
+    return out
+
+
+def short_ym(text, today=None):
+    """단기물 만기 -> (년, 월). "12/30", "12.24"처럼 연도가 없으면 오늘 이후 처음 오는 그 날짜."""
+    m = _SHORT_DATE_RE.search(text)
+    if m and 1 <= int(m[3]) <= 12:
+        return 2000 + int(m[1]), int(m[3])
+    m = _SHORT_MD_RE.search(text)
+    if not m:
+        return None
+    mo, d = int(m[1] or m[3]), int(m[2] or m[4])
+    today = today or datetime.date.today()
+    return today.year + ((mo, d) < (today.month, today.day)), mo
+
+
+def short_dated(text):
+    """만기나 종목코드가 적힌 글인지. "3개월 시디 사자" 같은 막연한 수요 글은 채권과 똑같이 안 보냄."""
+    return bool(short_ym(text) or re.search(r"KRZ[0-9A-Z]{9}", text))
+
+
+SECTORS = ["공사채 전체", "RW 제로", "발전자회사", "특은채", "은행채", "여전채 전체", "카드채", "캐피탈채", COCO] + SHORT
+# 여전채(2026-12-16): 카드사 + 캐피탈·할부·리스. 줄임말(국카, 현카, 메리츠캐…) 포함, 유동화는 뺌.
 CARD_RE = re.compile(r"카드(?!로(?![가-힣])|론|대금)|(?<![가-힣])(?:케이비)?(?:국|삼|현|신|우|하|롯|비씨)카(?![가-힣])")
 CAPITAL_RE = re.compile(r"캐피[탈털](?!로(?![가-힣]))|[가-힣A-Za-z]캐(?![가-힣])|커머셜|(?<![가-힣])현커(?![가-힣])"
                         r"|알씨아이|(?<![A-Za-z])RCI(?![A-Za-z])|(?:벤츠|폭스바겐|비엠더블유|BMW|토요타)\s?파이낸셜|오토리스|할부금융", re.I)
@@ -992,7 +1039,10 @@ COCO_BANK_RE = re.compile(r"\(상\s*[)/,]|신종|영구|후순위|\((?:[^()]*[/,
 
 
 def corp_sectors(text):
-    """회사채 호가 문구 -> 해당하는 구분들. 조건부자본증권이면 특은채·은행채에서는 뺌."""
+    """회사채 호가 문구 -> 해당하는 구분들. 조건부자본증권이면 특은채·은행채에서는 뺌. 단기물이면 단기물 구분만."""
+    st = short_types(text)
+    if st:
+        return st
     base, coco = _corp_base_sectors(text)
     return (base - {"특은채", "은행채"}) | {COCO} if coco else base
 
@@ -1013,12 +1063,11 @@ def _corp_base_sectors(text):
         out |= {"공사채 전체", "발전자회사"}
     if PUBLIC_RE.search(t):
         out.add("공사채 전체")
-    if not _CD_RE.search(t):  # 은행 CD는 채권이 아님(CD FRN은 채권)
-        if POLICY_RE.search(t):
-            out.add("특은채")
-        if BANK_RE.search(POLICY_RE.sub(" ", t)):
-            out.add("은행채")
-    if not _SHORT_TERM_RE.search(t) and "유동화" not in t:
+    if POLICY_RE.search(t):
+        out.add("특은채")
+    if BANK_RE.search(POLICY_RE.sub(" ", t)):
+        out.add("은행채")
+    if "유동화" not in t:
         if CARD_RE.search(t):
             out |= {"여전채 전체", "카드채"}
         if CAPITAL_RE.search(t):
@@ -1027,7 +1076,7 @@ def _corp_base_sectors(text):
     return out, coco
 
 
-_RULE_SECTOR_RES = [
+_RULE_SECTOR_RES = [(k, _SHORT_RES[k]) for k in ("예담", "전단채", "CP", "CD")] + [
     ("RW 제로", re.compile(r"(?:(?<![A-Za-z])RW|위험\s*가중치?)\s*(?:제로|zero|0(?!\d)\s*%?)(?:\s*채권?)?|무위험(?:\s*채권?)?", re.I)),
     ("발전자회사", re.compile(r"발전\s*자회사(?:채권?)?|(?<![가-힣])(?:발전채|발전사|발전|발자)(?![가-힣])")),
     (COCO, re.compile(r"조건부(?:\s*자본증권|채권?)?|코코(?:본드|채)?(?![가-힣])|(?<![A-Za-z])CoCo", re.I)),
@@ -1093,7 +1142,7 @@ def exclude_covers(sectors, s):
 def is_excluded(s, text):
     """제외에 걸리는 호가인지. 잘못 나가는 것보다 덜 나가는 쪽이 안전하므로 괄호 안까지 넓게 봄."""
     sectors, words = parse_exclude(s)
-    return bool(sectors & corp_sectors(text)) or any(w.upper() in text.upper() or issuer_in_quote(w, text) or same_issuer(w, text)
+    return bool(sectors & (corp_sectors(text) | (_corp_base_sectors(text)[0] if short_types(text) else set()))) or any(w.upper() in text.upper() or issuer_in_quote(w, text) or same_issuer(w, text)
                                                      for w in words)
 
 
@@ -1176,10 +1225,12 @@ def parse_rule(text):
     if not (issuers or sectors or mat or ratings):
         return None
     # "산금 조건부", "은행채 조건부"(쉼표 없이) = 그중 조건부자본증권만. 쉼표로 나누면 둘 중 하나
-    coco_only = COCO in sectors and bool(issuers or len(sectors) > 1) and not re.search(r"[,，·/]", t)
+    short = [x for x in sectors if x in SHORT]
+    coco_only = not short and COCO in sectors and bool(issuers or len(sectors) > 1) and not re.search(r"[,，·/]", t)
+    short_only = bool(short and (issuers or len(sectors) > len(short))) and not re.search(r"[,，·/]", t)  # "우리카드 CP", "은행 CD"
     if ex and exclude_covers(sectors, ", ".join(ex)):
         return None
-    return {"text": t, "issuers": issuers, "sectors": sectors, "coco_only": coco_only, "mat": mat, "exclude": ", ".join(ex),
+    return {"text": t, "issuers": issuers, "sectors": sectors, "coco_only": coco_only, "short_only": short_only, "mat": mat, "exclude": ", ".join(ex),
             "ratings": [r for r in RATING_ORDER if r in ratings]}
 
 
@@ -1187,9 +1238,12 @@ def describe_rule(rule):
     parts = []
     if rule.get("coco_only"):
         parts.append("구분: " + "·".join([x for x in rule["sectors"] if x != COCO] + rule["issuers"]) + " 중 " + COCO + "만")
+    elif rule.get("short_only"):
+        parts.append("구분: " + "·".join([x for x in rule["sectors"] if x not in SHORT] + rule["issuers"]) + "의 "
+                     + "·".join(x for x in rule["sectors"] if x in SHORT) + "만")
     elif rule.get("sectors"):
         parts.append("구분: " + "·".join(rule["sectors"]))
-    if rule["issuers"] and not rule.get("coco_only"):
+    if rule["issuers"] and not rule.get("coco_only") and not rule.get("short_only"):
         parts.append("발행사: " + "·".join(rule["issuers"]))
     if rule["mat"]:
         a, b = rule["mat"]
@@ -1232,7 +1286,6 @@ _NAME_SHORT = {"우금캐": "우리금융캐", "제이비우캐": "제이비우�
                "아이비캐": "아이비케이캐", "케이비카": "케이비국민카", "케이비국카": "케이비국민카", "가공": "한국가스공사",
                "공급망": "공급망안정화기금",
                "한전": "한국전력", "인도공": "인천도시공사", "한수원": "한국수력원자력", "캠코": "한국자산관리공사"}
-_SHORT_TERM_RE = re.compile(r"(?<![A-Za-z])CP(?![A-Za-z])|시피|전단채|전자단기", re.I)
 _SPECIAL_RE = re.compile(r"보증(?!공사)|신종|조건부|영구|후순위|\((?:[^()]*[/,\s])?후\s*[)/,]|\(상\s*[)/,]|콜|call", re.I)
 _HYBRID_RE = re.compile(_SPECIAL_RE.pattern.replace("보증(?!공사)|", "").replace("|콜|call", ""), re.I)
 
@@ -1307,7 +1360,7 @@ class Ratings:
         return self._cache[text]
 
     def _lookup(self, text):
-        if not self.by_isin or _SHORT_TERM_RE.search(text) or _CD_RE.search(text):  # CP·CD·전단채는 채권 등급과 다름
+        if not self.by_isin or short_types(text):  # CP·CD·전단채는 채권 등급과 다름
             return None
         m = re.search(r"KR[0-9A-Z]{10}(?![0-9A-Z])", text)
         if m and m.group(0) in self.by_isin:
@@ -1343,7 +1396,13 @@ def rule_matches(rule, item, include_unrated):
     sectors = rule.get("sectors") or []
     if rule.get("exclude") and is_excluded(rule["exclude"], text):
         return False
-    if rule.get("coco_only"):
+    st = short_types(text)
+    if st or rule.get("short_only"):  # 단기물은 그 구분을 고른 조건에만. "한화", "28년 AA- 이상" 같은 채권 조건에는 안 걸림
+        if not st & set(sectors):
+            return False
+        if rule.get("short_only") and not (any(w in text for w in rule["issuers"]) or _corp_base_sectors(text)[0] & set(sectors)):
+            return False
+    elif rule.get("coco_only"):
         base, coco = _corp_base_sectors(text)
         if not coco or not (any(w in text for w in rule["issuers"]) or base & set(sectors)):
             return False
@@ -1373,8 +1432,9 @@ CORP_TABLE = [("공사채", [("공사채 전체", "전체"), ("RW 제로", "RW �
               ("특은채", [("특은채", "전체")]),
               ("은행채", [("은행채", "전체")]),
               ("여전채", [("여전채 전체", "전체"), ("카드채", "카드"), ("캐피탈채", "캐피탈")]),
-              ("조건부자본증권", [(COCO, "전체")])]
-NO_RATING_ROWS = {"RW 제로"}  # 장학재단 등은 인포맥스에도 등급이 없어 등급을 걸면 빠짐
+              ("조건부자본증권", [(COCO, "전체")]),
+              ("단기물", [(x, x) for x in SHORT])]
+NO_RATING_ROWS = {"RW 제로"} | set(SHORT)  # 장학재단 등은 인포맥스에도 등급이 없어 등급을 걸면 빠짐
 
 
 def parse_ym_cell(s, end=False):
@@ -1427,7 +1487,7 @@ def row_matches(name, row, item, include_unrated):
     except ValueError:
         return False
     words = row_issuers(row)
-    return rule_matches(rule, item, include_unrated) and (not words or any(issuer_in_quote(w, item["text"]) for w in words))
+    return rule_matches(rule, item, include_unrated) and (not words or any(issuer_in_quote(w, item["text"]) or (name in SHORT and w in item["text"]) for w in words))
 
 
 def rows_on(r):
@@ -1475,6 +1535,13 @@ class Settings:
                     rows[name] = {"on": True}
                     rules.remove(rule)
                     log("'%s' 회사채 구분 '%s'을(를) 구분표로 옮김" % (r["name"], name))
+        if not self.data.get("short_ver"):  # 단기물을 따로 뺌(한 번만): "전부 보냄"이던 사람은 받던 그대로 받게 네 줄을 켜둠
+            for r in self.data["recipients"]:
+                if r["corp_all"]:
+                    for k in SHORT:
+                        r["corp_rows"].setdefault(k, {"on": True})
+                    log("'%s' 전단채·CP·CD·예담을 구분표의 '단기물' 줄로 옮김(받던 대로 켜둠)" % r["name"])
+            self.data["short_ver"] = 1
         self.save()
 
     def _migrate_legacy(self, log):
@@ -1524,7 +1591,7 @@ def recipient_wants(r, item):
     if not r["enabled"]:
         return False
     if item["corp"]:
-        return (r["corp_all"] or any(row_matches(n, row, item, r["corp_unrated"]) for n, row in r.get("corp_rows", {}).items())
+        return ((r["corp_all"] and not short_types(item["text"])) or any(row_matches(n, row, item, r["corp_unrated"]) for n, row in r.get("corp_rows", {}).items())
                 or any(rule_matches(rule, item, r["corp_unrated"]) for rule in r["corp_rules"]))
     return any(b in r["bonds"] for b in item["bonds"])
 
@@ -1925,7 +1992,8 @@ def run_gui(smoke_seconds=None):
             uni = set(universe())
             n = len([b for b in r["bonds"] if b in uni])
             k = len(rows_on(r)) + len(r["corp_rules"])
-            corp = " +회사채(전체)" if r["corp_all"] else (" +회사채 %d조건" % k if k else "")
+            ks = len([x for x in rows_on(r) if x in SHORT])
+            corp = " +회사채(전체)" + (" +단기물 %d" % ks if ks else "") if r["corp_all"] else (" +회사채 %d조건" % k if k else "")
             closed = "" if r["name"] in titles else "  (창 닫힘)"
             paused = r["name"] in engine.paused
             mark = "■ 멈춤" if paused else "●" if r["enabled"] else "○"
@@ -2215,7 +2283,7 @@ def run_gui(smoke_seconds=None):
             refresh_rules()
             log("'%s' 회사채 조건 삭제: %s" % (r["name"], describe_rule(rule)))
 
-    tk.Checkbutton(top_c, text="회사채 전부 보냄(아래 조건 무시)", variable=corp_all_var, command=on_corp_flags).pack(side="left")
+    tk.Checkbutton(top_c, text="일반채권 전부 보냄(단기물은 아래 표에서 따로)", variable=corp_all_var, command=on_corp_flags).pack(side="left")
     tk.Checkbutton(top_c, text="등급을 알 수 없는 호가도 보냄(등급 조건이 있을 때)", variable=corp_unrated_var,
                    command=on_corp_flags).pack(side="left", padx=12)
     fmt_var = tk.IntVar(value=1 if settings.data.get("corp_format", True) else 0)
@@ -2425,6 +2493,7 @@ RULE_CASES = [
     ("산금 조건부 27년", "구분: 산금 중 조건부자본증권만 · 만기: 2027.01~2027.12"),
     ("은행채, 조건부", "구분: 은행채·조건부자본증권"),
     ("A 이하", "등급: A 이하"),
+    ("CP", "구분: CP"), ("전단채, CP", "구분: 전단채·CP"), ("가나카드 CP", "구분: 가나카드의 CP만"), ("은행 CD 27년", "구분: 은행채의 CD만 · 만기: 2027.01~2027.12"),
 ]
 
 
@@ -2581,7 +2650,7 @@ def run_selftest():
                     bad += 1
                     print("FAIL corp_sectors", txt, got, exp)
     for txt, exp in [("28.9.12 가나케미칼54-2 (AAA/은행보증) 팔자", set()), ("26.12.24 가나제일차(우리은행) 팔자", set()),
-                     ("12/30 경남은행 CD 3.35% 매도", set()), ("27.1.15 신한은행 (민3.7) CD FRN 팔자", {B}),
+                     ("12/30 경남은행 CD 3.35% 매도", {"CD"}), ("27.1.15 신한은행 (민3.7) CD FRN 팔자", {B}),
                      ("27.3.9(화) 산금조건부(상) (민3.933) 팔자", {COCO}), ("27.3.9 산금 조건부 팔자", {COCO}),
                      ("27.2.17 하나은행조건부(상/후) (AA0) 팔자", {COCO}), ("28.1.1 신한은행24-02-이-영구10갑(신종) 팔자", {COCO}),
                      ("28.1.1 농업금융채권(은행)2021-04이-B(신종) 팔자", {COCO}), ("28.1.1 국민은행43-08(후) 팔자", {COCO}),
@@ -2605,6 +2674,46 @@ def run_selftest():
         if rule_matches(parse_rule(rtxt), classify(txt)[0], False) != exp:
             bad += 1
             print("FAIL sector rule", rtxt, txt)
+
+    # 단기물 따로(2026-12-16 사용자: "전단채, 예담, CD, CP는 따로 분류")
+    for txt, exp in [("26.12.23 가나지주(A1)CP 50*2 팔자 3.33%", "CP"), ("27.11.15 가나 시피 100억 4.09% 팔자", "CP"), ("27/1/22 가나증권CP 50*4장 매도", "CP"),
+                     ("26.12.21 가나공사 CP 100*2 3.35/36 매도", "CP"), ("26.12.18 가나증권 전단채 100억 추팔", "전단채"),
+                     ("12.17만기 가나증권 전단 300억 KRZS000000A0 팔자", "전단채"), ("[A1 ABSTB] 27.01.14 만기 가나제일차(A1) 100억원 4.12% 팔자 - 유동화(카드사 : 다라카드", "전단채"),
+                     ("12.24 농협은행 CD 50*2장 3.35% 팔자", "CD"), ("12/17 하나시디 50*2장 매도", "CD"), ("12/30만기 경남 씨디 50억 3.40/41 팔자", "CD"),
+                     ("27.4.24 국은CD 팔자", "CD"), ("27.1.20 가나제일차 100억 3.5% 팔자 (우리은행 정기예금 ABCP)", "예담"), ("27.3.15 예담 100억 사자", "예담"),
+                     ("27.1.15(금) 신한은행(변고정) (민3.727,끝.44,CD FRN) 팔자", None), ("28.6.27 가나캐피탈206-2 FRN (민3.625/끝전.70/CD91+37) 팔자", None),
+                     ("27.3.9 기업은행 (FRN 민 3.794/.8) 민+4원 3.654% 팔자 (1CD+31.4bp수준)", None), ("27.2.20 중금 (FRN 1mCD+17bp, 민3.695) 팔자", None),
+                     ("28.3.8 하나은행(~e97) 팔고 CP 사자", None), ("28.1.15 예금보험공사 팔자", None)]:
+        its = classify(txt)
+        got = [short_types(i["text"]) for i in its]
+        if got != [{exp} if exp else set()] or (exp and (corp_sectors(txt) != {exp} or its[0]["text"] != txt or tidy_corp(txt) != txt)):
+            bad += 1
+            print("FAIL 단기물", txt, got, corp_sectors(txt), tidy_corp(txt))
+    for txt in ("3개월 시디 사자", "삼월 예담사자", "27.1월 cd 사자", "1년 증권사 CP 사자관심"):  # 만기일 없는 수요 글
+        if classify(txt):
+            bad += 1
+            print("FAIL 단기물 수요 글", txt)
+    d0 = datetime.date(2026, 12, 16)
+    got = [short_ym(x, d0) for x in ("12/30 경남CD 팔자", "12.24 농협은행 CD 팔자", "1/14 가나 CP 팔자", "27/6/25 가나CP 팔자", "가나CP 3.30 팔자")]
+    if got != [(2026, 12), (2026, 12), (2027, 1), (2027, 6), None]:
+        bad += 1
+        print("FAIL 단기물 만기", got)
+    CPQ, CDQ, BQ = "27.4.23 우리카드 CP 50억 4.0% 팔자", "27.4.27 국민은행 CD 50억 팔자", "27.4.23 우리카드200 팔자"
+    for who, exp in [({"corp_all": True}, [0, 0, 1]), ({"corp_rows": {"CP": {"on": True}}}, [1, 0, 0]), ({"corp_rows": {"CD": {"on": True, "to": "27.3"}}}, [0, 0, 0]),
+                     ({"corp_rows": {"CD": {"on": True, "from": "27.4"}}}, [0, 1, 0]), ({"corp_rows": {"은행채": {"on": True}, "여전채 전체": {"on": True}}}, [0, 0, 1]),
+                     ({"corp_rows": {"CP": {"on": True, "exclude": "카드"}}}, [0, 0, 0]), ({"corp_rows": {"CP": {"on": True, "issuers": "우카, 신한"}}}, [1, 0, 0]),
+                     ({"corp_rules": [parse_rule("우리카드")]}, [0, 0, 1]), ({"corp_rules": [parse_rule("우리카드 CP")]}, [1, 0, 0]),
+                     ({"corp_rules": [parse_rule("신한카드 CP")]}, [0, 0, 0]), ({"corp_rules": [parse_rule("은행 CD")]}, [0, 1, 0]),
+                     ({"corp_rules": [parse_rule("27년")]}, [0, 0, 1]), ({"corp_rules": [parse_rule("CP, 우리카드")]}, [1, 0, 1])]:
+        rr = {"enabled": True, "bonds": [], "corp_all": False, "corp_unrated": False, "corp_rules": [], "corp_rows": {}, **who}
+        got = [int(bool(recipient_wants(rr, classify(x)[0]))) for x in (CPQ, CDQ, BQ)]
+        if got != exp:
+            bad += 1
+            print("FAIL 단기물 조건", who, got, "기대", exp)
+    mix = split_corp("26.12.23 가나지주(A1)CP 50*2 팔자 28.1.3 다라금융30-3 (민4.0, 끝.5) 팔자")
+    if [sorted(corp_sectors(x)) for x in mix] != [["CP"], []]:
+        bad += 1
+        print("FAIL 단기물 섞인 글", mix)
 
     # 인포맥스 등급으로 채우기(2026-12-16). 회사·종목은 가짜
     rt = Ratings(path=os.devnull)
