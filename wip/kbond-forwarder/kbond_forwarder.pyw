@@ -18,6 +18,7 @@
   줄을 체크하면 받고, 만기("28.1"~"28.6", 한쪽만 써도 됨)·등급·발행사 칸을 채우면 그만큼 좁혀짐.
   한 줄 안은 모두 만족(AND), 여러 줄은 하나라도 맞으면(OR). 발행사 칸은 줄임말도 알아봄(국민카드 = 국카).
   제외 칸: 회사 이름(줄임말 포함)이나 구분(발전자회사, RW 제로, 카드…), 호가에 적힌 말(지주보증, FRN…)을 쉼표로. 걸리면 그 줄로는 안 보냄.
+- 표 바로 아래: 만기를 적은 조건으로 나가는 같은 호가(종목+방향+호가)를 얼마마다 한 번 보낼지(사람마다, 기본 30분). 호가가 바뀌면 바로 보냄.
 - 그 아래 추가 조건: 표로 안 되는 것(일반 회사채 등)을 말하듯이 입력. "28년 3월 만기 한화", "27.1~28.6 롯데 A+ 이상", "AA-, A+".
   여기의 발행사는 글자 그대로 비교함.
   등급은 호가에 적힌 것이 먼저, 안 적혀 있으면 인포맥스 등급(kbond_ratings.csv, update_ratings.py로 갱신).
@@ -35,7 +36,7 @@
                       다 알아듣지 못하면 원문에서 수수료 표시(수반, 수10)만 빼고 보냄. 화면의 "양식 맞춰 보냄"으로 끔.
   공통: 원 발신 딜러 서명([..] (..) <..>)은 뺌.
 
-안전장치: 한 사람에게 1분에 60건을 넘기면 그 사람만 멈춤 / 감시 방에는 절대 안 보냄 / 중복 실행 차단 / 같은 사람에게 같은 내용은 60초(회사채 30초) 내 1번 /
+안전장치: 한 사람에게 1분에 60건을 넘기면 그 사람만 멈춤 / 감시 방에는 절대 안 보냄 / 중복 실행 차단 / 같은 사람에게 같은 내용은 60초(회사채 30초, 만기 지정 조건은 고른 시간) 내 1번 /
 입력창에 쓰던 글 있으면 보류 / Enter 전에 입력창을 다시 읽어 확인 / type_keys 특수문자 이스케이프 /
 화면 잠금 중 실패는 보류로 기록.
 전송 뒤 케이본드가 커서를 그 창으로 가져가면 원래 치던 자리로 되돌림(설정 restore_focus=false로 끔).
@@ -70,6 +71,8 @@ BOND_ALIASES = ["구구통", "구삼통", "통당", "구통", "삼통", "통딱"
 POLL_MS = 300
 DEDUP_SEC = 60
 DEDUP_CORP_SEC = 30  # 회사채(크레딧)는 보내는 문구가 같으면 30초(2026-12-16 사용자)
+REPEAT_MIN = 30  # 만기를 지정한 조건으로 나가는 회사채: 같은 호가는 이 시간(분)에 한 번, 호가가 바뀌면 바로(2026-12-16 사용자). 사람마다 고름
+REPEAT_CHOICES = [(0, "30초"), (10, "10분"), (30, "30분"), (60, "1시간")]
 # 받는 사람 한 명에게 1분에 이보다 많이 보내려 하면 그 사람만 멈춤 (설정 max_sends_per_min으로 조정)
 # 처음엔 전체 합쳐 30건에 전송 OFF였는데, 받는 사람이 늘면서 정상적인 양에도 자주 꺼져서 바꿈(2026-12-16 사용자 승인).
 MAX_SENDS_PER_MIN = 60
@@ -855,6 +858,24 @@ def corp_key(text):
     return re.sub(r"[^0-9A-Za-z가-힣.+\-%]", "", text).strip(".")
 
 
+_QUOTE_RE = re.compile(r"(\d\d\.\d+\.\d+)\([월화수목금토일]\) (\S+)(?: 민 ([\d.]+)%)?(?: \([^()]*\))? (팔자|사자|팔고|사고|/)(?: (.*))?$")
+_PRICE_RE = re.compile(r"[+\-][\d.]+원|(?:언더|오버)[\d.]+|민평|민?[+\-][\d.]+|[\d.]+(?=%)")
+
+
+def quote_identity(text):
+    """정리된 회사채 문구 -> (종목+방향, 호가). 끝전·등급·수량·비고를 적고 안 적고는 같은 호가로 봄.
+    "+1원"과 "+1원 3.905%"도 같음. 양식으로 못 바꾼 글은 글 전체가 같아야 같은 호가."""
+    m = _QUOTE_RE.match(text)
+    if not m:
+        return (corp_key(text),), ""
+    day, name, mp, side, rest = m[1], m[2], m[3], m[4], m[5] or ""
+    bond = (day, name, side) + (() if re.search(r"\d", name) or not mp else (float(mp),))  # 회차가 없으면 민평으로 종목을 구분
+    if side not in ("팔자", "사자") or "/" in rest:
+        return bond, rest
+    p = _PRICE_RE.match(rest)
+    return bond, (p[0].rstrip("0").rstrip(".") if p and p[0][-1].isdigit() and "." in p[0] else p[0]) if p else ""
+
+
 def classify(msg):
     orig = _collapse(msg)  # 원문 그대로 보내는 경우에 씀
     msg = _collapse(canonicalize_msb(orig))  # 종목 인식용(통안채 만기 표기 통일)
@@ -1620,9 +1641,18 @@ def recipient_wants(r, item):
     if not r["enabled"]:
         return False
     if item["corp"]:
-        return ((r["corp_all"] and not short_types(item["text"])) or any(row_matches(n, row, item, r["corp_unrated"]) for n, row in r.get("corp_rows", {}).items())
-                or any(rule_matches(rule, item, r["corp_unrated"]) for rule in r["corp_rules"]))
+        return corp_match(r, item) is not None
     return any(b in r["bonds"] for b in item["bonds"])
+
+
+def corp_match(r, item):
+    """받지 않으면 None, 만기를 지정한 조건에만 걸리면 "만기", 그 밖에는 "일반" """
+    if r["corp_all"] and not short_types(item["text"]):
+        return "일반"
+    dated = [bool(row.get("from", "").strip() or row.get("to", "").strip())
+             for n, row in r.get("corp_rows", {}).items() if row_matches(n, row, item, r["corp_unrated"])]
+    dated += [bool(rule.get("mat")) for rule in r["corp_rules"] if rule_matches(rule, item, r["corp_unrated"])]
+    return None if not dated else "만기" if all(dated) else "일반"
 
 
 def recipient_has_any(r):
@@ -1686,6 +1716,9 @@ class Engine:
         self.guard = FocusGuard()
         self.outbox = {}  # 1:N 창 -> 차례를 기다리는 [(들어온 시각, 문구)]
         self._multi_last = {}
+        self._rep_sent = {}  # (받는 사람, 전송 ON 여부, 종목+방향) -> {호가: 보낸 시각}
+        self._rep_text = {}  # (받는 사람, 문구) -> 위 기록의 자리. 보류되면 안 보낸 것으로 되돌림
+        self._seen = {}  # (올린 사람, 종목+방향) -> {호가: 마지막으로 올린 시각}
 
     def set_enabled(self, on):
         if on:
@@ -1770,8 +1803,18 @@ class Engine:
                     text = tidy_corp(text)
                     key = ("회사채", corp_key(text))
                 wait = self.s.data.get("dedup_corp_sec", DEDUP_CORP_SEC) if item["corp"] else dedup
+                ident = quote_identity(text if self.s.data.get("corp_format", True) else tidy_corp(text)) if item["corp"] else None
+                if ident:
+                    self._seen.setdefault((mm["sender"], ident[0]), {})[ident[1]] = time.time()
                 for name in targets:
-                    if not replay:
+                    r = self.s.get(name)
+                    mins = r.get("corp_repeat_min", REPEAT_MIN) if ident and corp_match(r, item) == "만기" else 0
+                    if replay:
+                        pass
+                    elif mins:
+                        if not self._repeat_ok(name, mm["sender"], ident, mins, text):
+                            continue
+                    else:
                         k = (name,) + key
                         last = self.recent.get(k)
                         if last is not None and time.time() - last < wait:
@@ -1781,6 +1824,19 @@ class Engine:
                         self.submit(name, text)
                     else:
                         self.log("[OFF·%s] → %s : %s" % (item["kind"], name, text))
+
+    def _repeat_ok(self, name, sender, ident, mins, text):
+        """만기 지정 조건: 같은 종목·방향·호가는 mins분에 한 번. 올린 사람이 그 사이 다른 호가를 냈다가 돌아온 것은
+        호가가 바뀐 것이라 보냄(여러 딜러가 서로 다른 호가를 번갈아 올리는 것은 바뀐 게 아님)."""
+        (bond, price), now = ident, time.time()
+        k = (name, self.enabled, bond)  # 전송 OFF일 때 화면에만 나온 것은 보낸 것으로 치지 않음
+        last = self._rep_sent.setdefault(k, {}).get(price)
+        moved = max([t for p, t in self._seen.get((sender, bond), {}).items() if p != price], default=None)
+        if last is not None and now - last < mins * 60 and not (moved is not None and moved > last):
+            return False
+        self._rep_sent[k][price] = now
+        self._rep_text[(name, text)] = (k, price)
+        return True
 
     def items_of(self, body):
         for item in classify(body):
@@ -1792,6 +1848,9 @@ class Engine:
                     yield _item(item["kind"], x, ("회사채", corp_key(x)), corp=True, attrs=corp_attrs(x))
 
     def hold(self, name, text, reason):
+        k, price = self._rep_text.pop((name, text), (None, None))
+        if k:  # 안 나갔으니 다음에 같은 호가가 올라오면 보냄
+            self._rep_sent[k].pop(price, None)
         self.stats["held"] += 1
         self.log("[보류] → %s : %s — %s" % (name, text, reason))
 
@@ -2037,6 +2096,22 @@ def run_gui(smoke_seconds=None):
     tablef = tk.Frame(corpf)  # 구분표: 한 줄 = 한 구분
     tablef.pack(fill="x", padx=4)
     table = {}  # 구분 -> {"on","from","to","rating","issuers": 변수, "check","status": 위젯}
+    repf = tk.Frame(corpf)
+    repf.pack(fill="x", padx=4, pady=(4, 0))
+    tk.Label(repf, text="만기를 적은 조건: 같은 호가는").pack(side="left")
+    rep_cb = ttk.Combobox(repf, state="readonly", width=6, values=[x for _, x in REPEAT_CHOICES])
+    rep_cb.pack(side="left", padx=4)
+    tk.Label(repf, text="에 한 번만 보냄 (호가가 바뀌면 바로 보냄)").pack(side="left")
+
+    def on_repeat(_=None):
+        r = selected()
+        if r:
+            r["corp_repeat_min"] = REPEAT_CHOICES[rep_cb.current()][0]
+            settings.save()
+            log("'%s' 만기를 적은 조건: 같은 호가는 %s에 한 번" % (r["name"], rep_cb.get()))
+
+    rep_cb.bind("<<ComboboxSelected>>", on_repeat)
+    rep_cb.bind("<MouseWheel>", lambda e: "break")
     tk.Label(corpf, text="추가 조건 (표로 안 되는 것)   예) 28년 3월 만기 한화   /   27.1~28.6 롯데 A+ 이상   /   롯데 롯데캐피탈 제외",
              fg="#555", anchor="w").pack(fill="x", pady=(6, 0))
     entf = tk.Frame(corpf)
@@ -2082,6 +2157,8 @@ def run_gui(smoke_seconds=None):
             rules_lb.insert("end", "  %s      ← \"%s\"" % (describe_rule(rule), rule["text"]))
         corp_all_var.set(1 if r["corp_all"] else 0)
         corp_unrated_var.set(1 if r["corp_unrated"] else 0)
+        mins = r.get("corp_repeat_min", REPEAT_MIN)
+        rep_cb.set(dict(REPEAT_CHOICES).get(mins, "%g분" % mins))
 
     def rebuild_grid():
         for w in grid.winfo_children():
@@ -2892,6 +2969,52 @@ def run_selftest():
     if got != [quote, 0, "26-5 55+", 0, 29, quote, 31, 31, "26-5 55+", 61]:
         bad += 1
         print("FAIL 중복 간격", got)
+
+    # 만기 지정 조건(2026-12-16): 같은 호가는 30분에 한 번, 바뀌면 바로. 만기 없는 사람은 전처럼 30초
+    for a, b, same in [("28.1.15(토) 가나은행 민 3.9% (끝.5) 팔자 +1원", "28.1.15(토) 가나은행 민 3.90% (AAA) 팔자 +1원 3.885% 100억", True),
+                       ("28.1.15(토) 가나은행 민 3.9% 팔자", "28.1.15(토) 가나은행 민 3.91% 팔자", False),  # 회차가 없고 민평이 다르면 다른 종목
+                       ("28.1.15(토) 가나카드12-1 민 3.9% (AA+) 팔자", "28.1.15(토) 가나카드12-1 팔자 50억", True),
+                       ("28.1.15(토) 가나카드12-1 팔자", "28.1.15(토) 가나카드12-2 팔자", False), ("28.1.15(토) 가나카드12-1 팔자", "28.1.15(토) 가나카드12-1 사자", False),
+                       ("28.1.15(토) 가나카드12-1 팔자 -4", "28.1.15(토) 가나카드12-1 팔자 -5", False), ("28.1.15(토) 가나카드12-1 팔자 언더2", "28.1.15(토) 가나카드12-1 팔자 언더2.5", False),
+                       ("28.1.15(토) 가나카드12-1 팔자 3.90%", "28.1.15(토) 가나카드12-1 팔자 3.9%", True), ("28.1.15(토) 가나카드12-1 팔자 +10원", "28.1.15(토) 가나카드12-1 팔자 +1원", False),
+                       ("28.1.15(토) 가나카드12-1 팔자 언더10", "28.1.15(토) 가나카드12-1 팔자 언더1", False), ("28.1.15(토) 가나카드12-1 팔자 / 사자 민평", "28.1.15(토) 가나카드12-1 팔자", False)]:
+        if (quote_identity(a) == quote_identity(b)) != same:
+            bad += 1
+            print("FAIL 같은 호가", a, b, quote_identity(a), quote_identity(b))
+    base = {"enabled": True, "bonds": [], "corp_all": False, "corp_unrated": False, "corp_rules": [], "corp_rows": {}}
+    rows8 = lambda **k: {"은행채": {"on": True, **k}}  # noqa: E731
+    Q = "28.1.15 가나은행 (민3.9 끝.5) 팔자 "
+    feed = [(0, "나", ""), (40, "다", ""), (600, "다", "+1원"), (660, "나", ""), (700, "다", "+1원 3.885%"), (720, "다", ""), (900, "나", "100억"), (2600, "나", ""),
+            (2640, "나", "")]  # 660: 나는 계속 같은 호가, 720: 다가 +1원에서 되돌림, 2600: 30분 지남
+    time_keep = time.time
+    for who, exp in [(dict(base, corp_rows=rows8(to="28.6")), [0, 600, 720, 2600]), (dict(base, corp_rules=[parse_rule("28년 1월 가나은행")]), [0, 600, 720, 2600]),
+                     (dict(base, corp_rows=rows8(to="28.6"), corp_repeat_min=60), [0, 600, 720]),
+                     (dict(base, corp_rows=rows8(to="28.6"), corp_repeat_min=0), [x[0] for x in feed]), (dict(base, corp_rows=rows8()), [x[0] for x in feed]),
+                     (dict(base, corp_rows=rows8(to="28.6"), corp_all=True), [x[0] for x in feed])]:
+        st8, log8 = Settings(path=os.devnull), []
+        st8.data["recipients"] = [dict(who, name="가")]
+        e8, got = Engine(st8, log8.append, can_send=False), []
+        try:
+            for at, sender, tail in feed:
+                time.time = lambda v=5000.0 + at: v
+                n = len(log8)
+                e8.handle_lines(["%s (09:00:00) : %s%s" % (sender, Q, tail)], "전체")
+                got += [at] * (len(log8) - n)
+        finally:
+            time.time = time_keep
+        if got != exp:
+            bad += 1
+            print("FAIL 만기 지정 반복", {k: v for k, v in who.items() if v}, got, exp)
+    st8.data["recipients"] = [dict(base, name="가", corp_rows=rows8(to="28.6"))]  # OFF 때 본 것, 보류된 것은 보낸 것으로 치지 않음
+    e8, got = Engine(st8, lambda x: None, can_send=False), []
+    e8.submit = lambda name, text: (got.append(text), e8.hold(name, text, "창이 닫힘") if len(got) == 1 else None)
+    e8.handle_lines(["나 (09:00:00) : " + Q], "전체")
+    e8.enabled = True
+    for _ in range(4):
+        e8.handle_lines(["나 (09:00:00) : " + Q], "전체")
+    if len(got) != 2:
+        bad += 1
+        print("FAIL 만기 지정 보류", got)
 
     # 두 방 같이 보기(2026-12-16): 블커본드의 회사채도 읽고, 두 방에 같이 올라온 호가는 한 번만
     logs = []
