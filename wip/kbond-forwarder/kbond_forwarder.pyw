@@ -12,7 +12,7 @@
 - 왼쪽: 받는 사람. [추가]는 지금 열려 있는 케이본드 1:1 창/방 중에서 고름. ●받기 켜짐 ○꺼짐.
   "(창 닫힘)"이면 그 사람 1:1 창을 열어둬야 보낼 수 있음.
 - 오른쪽 위: 국고채·통안채 체크박스. 목록 = 케이본드 종목마스터(msgissbondmast.txt, 매일 아침 갱신)의
-  만기 안 된 국고채 + 통안 별칭. 새로 추가한 사람은 전부 해제 상태로 시작(사용자 결정).
+  만기 안 된 국고채 + 별칭(통당, 국당, 국전…). 새로 추가한 사람은 전부 해제 상태로 시작(사용자 결정).
 - 오른쪽 아래: 회사채 구분표. 공사채(전체/RW 제로/발전자회사) · 특은채 · 은행채 · 여전채(전체/카드/캐피탈) · 조건부자본증권.
   줄을 체크하면 받고, 만기("28.1"~"28.6", 한쪽만 써도 됨)·등급·발행사 칸을 채우면 그만큼 좁혀짐.
   한 줄 안은 모두 만족(AND), 여러 줄은 하나라도 맞으면(OR). 발행사 칸은 줄임말도 알아봄(국민카드 = 국카).
@@ -62,7 +62,7 @@ MASTER_PATH = r"C:\KBond\KBondMessenger\data\msgissbondmast.txt"
 # 블커본드는 전부(2026-12-16 사용자: "공사, 특은, 은행채들은 블커본드 방에도 올라온다"). 두 방에 같이 올라온 것은 중복 방지로 한 번만.
 DEFAULT_SOURCES = [{"room": "[채권] 블커본드", "take": "전체"}, {"room": "[채권] 막무가내", "take": "회사채"}]
 DEFAULT_TEST_ROOM = "[채권] Test"
-MSB_ALIASES = ["구구통", "구삼통", "통당", "구통", "삼통", "통딱", "국딱"]  # 긴 이름 먼저
+BOND_ALIASES = ["구구통", "구삼통", "통당", "구통", "삼통", "통딱", "국딱", "국당", "국전"]  # 긴 이름 먼저. 국당·국전은 2026-12-16 추가
 POLL_MS = 300
 DEDUP_SEC = 60
 # 1분에 이보다 많이 보내려 하면 전송을 스스로 OFF (설정 max_sends_per_min으로 조정)
@@ -486,7 +486,7 @@ def canonicalize_msb(msg):
     return MSB_MENTION_RE.sub(rep, msg)
 
 
-BOND_PAT = MSB_LABEL_PAT + r"|\d{2}-\d{1,2}|" + "|".join(MSB_ALIASES)
+BOND_PAT = MSB_LABEL_PAT + r"|\d{2}-\d{1,2}|" + "|".join(a + "(?![전력])" if a == "국전" else a for a in BOND_ALIASES)  # "한국전력", "국전전"은 국전이 아님
 _NB = r"(?<![0-9A-Za-z가-힣\-./])"
 _Q = r"(?P<q1>\d{2,3})(?:(?:\s*/\s*|\s+)(?P<q2>\d{2,3}))?"
 LEG_RE = re.compile(
@@ -1538,11 +1538,11 @@ def run_gui(smoke_seconds=None):
     state = {"master": load_master(), "master_mtime": None, "sel": None, "tick": 0}
 
     def universe():
-        return MSB_ALIASES + state["master"]["msb"] + state["master"]["ktb"]
+        return BOND_ALIASES + state["master"]["msb"] + state["master"]["ktb"]
     try:
         state["master_mtime"] = os.path.getmtime(MASTER_PATH)
     except OSError:
-        log("[경고] 종목마스터 파일이 없음: %s — 통안 별칭만 표시" % MASTER_PATH)
+        log("[경고] 종목마스터 파일이 없음: %s — 별칭만 표시" % MASTER_PATH)
 
     pane = tk.PanedWindow(root, orient="horizontal", sashwidth=6)
     pane.pack(fill="both", expand=True, padx=8, pady=4)
@@ -1662,7 +1662,7 @@ def run_gui(smoke_seconds=None):
                     row=row + i // cols, column=i % cols, sticky="w")
             row += (len(codes) + cols - 1) // cols
 
-        section("통안 별칭", MSB_ALIASES)
+        section("별칭", BOND_ALIASES)
         section("통안채(만기) — 종목마스터, 만기 안 된 %d종목" % len(state["master"]["msb"]), state["master"]["msb"])
         section("국고채 — 종목마스터, 만기 안 된 %d종목" % len(state["master"]["ktb"]), state["master"]["ktb"])
 
@@ -2045,6 +2045,8 @@ SELFTEST_CASES = [
     ("25-10 80 805+", ["25-10 80 805세트+"]), ("25-10 795 100 사자", []),
     ("26-8 625+ 26-5 61+", ["26-8 625+", "26-5 61+"]),
     ("통당 775 팔고 구통 76 사자", ["통당 775- 구통 76+ 교체"]), ("통당 775- 구통 76+ 교체", ["통당 775- 구통 76+ 교체"]),
+    ("국당 715-", ["국당 715-"]), ("국전  73  사자   10억  단위", ["국전 73+ 10억"]), ("국전 72- 20억", ["국전 72- 20억"]),
+    ("국당 72 팔고 국전 73 사자", ["국당 72- 국전 73+ 교체"]), ("국전전 73 사자", []), ("한국전력 73 사자", []), ("국당 국전 사자 관심", []),
     ("구구통 685+", ["구구통 685+"]), ("삼통 70- 30억", ["삼통 70- 30억"]), ("구삼통 72 725세트-", ["구삼통 72 725세트-"]),
     ("23-10 +2원팔자", ["23-10 +2원 팔자"]), ("16-8 +1.5원 팔자", ["16-8 +1.5원 팔자"]),
     ("26-8 팔고 26-2 사는 교체 -0.5 자툴", ["26-8 팔고 26-2 사는 교체 -0.5 자툴"]),
