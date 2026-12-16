@@ -17,7 +17,7 @@
   조건 여러 개는 하나라도 맞으면(OR).
     "카드, 캐피탈"            발행사 이름에 카드 또는 캐피탈이 들어간 것
     "28년 3월 만기 카드채"    + 만기가 2028년 3월인 것    ("28.3", "27.1~28.6", "28년"도 됨)
-    "공사채 전체", "RW 제로", "발전자회사", "특은채", "은행채"   발행사 구분(줄임말 포함, 체크박스로도 됨)
+    "공사채 전체", "RW 제로", "발전자회사", "특은채", "은행채", "조건부자본증권"   발행사 구분(줄임말 포함, 체크박스로도 됨)
     "캐피탈 AA- 이상"         + 등급 AAA~AA-               ("A+", "AA-, A+"처럼 콕 집어도 됨)
   호가에 등급이 안 적혀 있으면 기본은 안 보냄 — "등급 표시 없는 호가도 보냄" 체크 시 보냄.
   발행사는 글자 그대로 비교함: "국카"(국민카드 약칭)는 "카드"로 안 잡힘 → 조건에 "국카"도 넣을 것.
@@ -677,11 +677,23 @@ BANK_RE = re.compile(
     r"|" + _B + r"(?:국민|신한|우리|하나|KB국민|부산|대구|경남|광주|전북|제주)채" + r"|" + _B + r"(?:국은|신은|하은|부은|대은|경은|광은|전은|제은)(?![가-힣])"
     r"|" + _B + r"국민(?=\s*(?:\d|$|\s))", re.I)
 _CD_RE = re.compile(r"(?<![A-Za-z])CD(?!\s*(?:FRN|\+|91|금리))|[시씨]디", re.I)
-SECTORS = ["공사채 전체", "RW 제로", "발전자회사", "특은채", "은행채"]
+COCO = "조건부자본증권"
+SECTORS = ["공사채 전체", "RW 제로", "발전자회사", "특은채", "은행채", COCO]
+# 조건부자본증권(2026-12-16 사용자: 특은채·은행채에서 빼서 따로). "조건부"라고 안 쓰고 (상)/(신종)/(후)로만 적는 것은
+# 은행·특은·금융지주 것만. 일반 회사·보험의 신종/후순위는 조건부가 아님. "중소기업은행(신)"은 일반 채권이라 "(신)"은 안 봄.
+COCO_RE = re.compile(r"조건부|상각형|코코본드|(?<![A-Za-z])CoCo", re.I)
+BANK_HOLDING_RE = re.compile(r"(?<!메리츠)(?<!메리츠금융)(?<!한투)(?<!한국투자)(?<!한국투자금융)(?:금융)?지주")  # 은행 없는 지주의 신종은 조건부 아님
+COCO_BANK_RE = re.compile(r"\(상\s*[)/,]|신종|영구|후순위|\((?:[^()]*[/,\s])?후\s*[)/,]")
 
 
 def corp_sectors(text):
-    """회사채 호가 문구 -> 해당하는 구분들. 괄호 안("(AAA/은행보증)", "(우리은행)")은 발행사가 아니라서 안 봄."""
+    """회사채 호가 문구 -> 해당하는 구분들. 조건부자본증권이면 특은채·은행채에서는 뺌."""
+    base, coco = _corp_base_sectors(text)
+    return (base - {"특은채", "은행채"}) | {COCO} if coco else base
+
+
+def _corp_base_sectors(text):
+    """-> (발행사 구분들, 조건부자본증권인지). 괄호 안("(AAA/은행보증)", "(우리은행)")은 발행사가 아니라서 안 봄."""
     t = text
     for _ in range(3):
         t = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", " ", t)
@@ -697,12 +709,14 @@ def corp_sectors(text):
             out.add("특은채")
         if BANK_RE.search(POLICY_RE.sub(" ", t)):
             out.add("은행채")
-    return out
+    coco = bool(COCO_RE.search(text) or (COCO_BANK_RE.search(text) and (out & {"특은채", "은행채"} or BANK_HOLDING_RE.search(t))))
+    return out, coco
 
 
 _RULE_SECTOR_RES = [
     ("RW 제로", re.compile(r"(?:(?<![A-Za-z])RW|위험\s*가중치?)\s*(?:제로|zero|0(?!\d)\s*%?)(?:\s*채권?)?|무위험(?:\s*채권?)?", re.I)),
     ("발전자회사", re.compile(r"발전\s*자회사(?:채권?)?|(?<![가-힣])(?:발전채|발전사|발전|발자)(?![가-힣])")),
+    (COCO, re.compile(r"조건부(?:\s*자본증권|채권?)?|코코(?:본드|채)?(?![가-힣])|(?<![A-Za-z])CoCo", re.I)),
     ("특은채", re.compile(r"(?<![가-힣])특수?은행?채?(?![가-힣])")),
     ("은행채", re.compile(r"(?<![가-힣])은행채?(?![가-힣])")),
     ("공사채 전체", re.compile(r"(?<![가-힣])공사채?(?:\s*전체)?(?![가-힣])")),
@@ -776,15 +790,19 @@ def parse_rule(text):
             issuers.append(w)
     if not (issuers or sectors or mat or ratings):
         return None
-    return {"text": t, "issuers": issuers, "sectors": sectors, "mat": mat,
+    # "산금 조건부", "은행채 조건부"(쉼표 없이) = 그중 조건부자본증권만. 쉼표로 나누면 둘 중 하나
+    coco_only = COCO in sectors and bool(issuers or len(sectors) > 1) and not re.search(r"[,，·/]", t)
+    return {"text": t, "issuers": issuers, "sectors": sectors, "coco_only": coco_only, "mat": mat,
             "ratings": [r for r in RATING_ORDER if r in ratings]}
 
 
 def describe_rule(rule):
     parts = []
-    if rule.get("sectors"):
+    if rule.get("coco_only"):
+        parts.append("구분: " + "·".join([x for x in rule["sectors"] if x != COCO] + rule["issuers"]) + " 중 " + COCO + "만")
+    elif rule.get("sectors"):
         parts.append("구분: " + "·".join(rule["sectors"]))
-    if rule["issuers"]:
+    if rule["issuers"] and not rule.get("coco_only"):
         parts.append("발행사: " + "·".join(rule["issuers"]))
     if rule["mat"]:
         a, b = rule["mat"]
@@ -810,8 +828,12 @@ def is_plain_sector(rule, name):
 def rule_matches(rule, item, include_unrated):
     text, attrs = item["text"], item["attrs"] or {}
     sectors = rule.get("sectors") or []
-    if (rule["issuers"] or sectors) and not (any(w in text for w in rule["issuers"])
-                                             or corp_sectors(text) & set(sectors)):
+    if rule.get("coco_only"):
+        base, coco = _corp_base_sectors(text)
+        if not coco or not (any(w in text for w in rule["issuers"]) or base & set(sectors)):
+            return False
+    elif (rule["issuers"] or sectors) and not (any(w in text for w in rule["issuers"])
+                                               or corp_sectors(text) & set(sectors)):
         return False
     if rule["mat"]:
         ym = attrs.get("ym")
@@ -853,11 +875,10 @@ class Settings:
                 pr = parse_rule(kw)
                 if pr:
                     rules.append(pr)
-            for i, rule in enumerate(rules):  # 구분(sectors)이 생기기 전에 저장된 조건: "공사채"=글자 "공사" -> 구분으로
-                if "sectors" not in rule:
-                    rules[i] = parse_rule(rule["text"]) or dict(rule, sectors=[])
-                    if rules[i]["sectors"]:
-                        log("'%s' 회사채 조건 '%s'을(를) 새 구분으로 바꿈: %s" % (r["name"], rule["text"], describe_rule(rules[i])))
+            for i, rule in enumerate(rules):  # 예전 버전이 저장한 조건은 입력한 글자를 지금 기준으로 다시 해석
+                rules[i] = parse_rule(rule["text"]) or rule
+                if describe_rule(rules[i]) != describe_rule(rule):
+                    log("'%s' 회사채 조건 '%s'을(를) 새 기준으로 바꿈: %s" % (r["name"], rule["text"], describe_rule(rules[i])))
         self.save()
 
     def _migrate_legacy(self, log):
@@ -1621,6 +1642,9 @@ RULE_CASES = [
     ("발전자회사 AAA", "구분: 발전자회사 · 등급: AAA"),
     ("특은채, 카드", "구분: 특은채 · 발행사: 카드"),
     ("기업은행", "발행사: 기업은행"),
+    ("조건부자본증권", "구분: 조건부자본증권"),
+    ("산금 조건부 27년", "구분: 산금 중 조건부자본증권만 · 만기: 2027.01~2027.12"),
+    ("은행채, 조건부", "구분: 은행채·조건부자본증권"),
     ("A 이하", "등급: A 이하"),
 ]
 
@@ -1777,13 +1801,25 @@ def run_selftest():
                     print("FAIL corp_sectors", txt, got, exp)
     for txt, exp in [("28.9.12 가나케미칼54-2 (AAA/은행보증) 팔자", set()), ("26.12.24 가나제일차(우리은행) 팔자", set()),
                      ("12/30 경남은행 CD 3.35% 매도", set()), ("27.1.15 신한은행 (민3.7) CD FRN 팔자", {B}),
+                     ("27.3.9(화) 산금조건부(상) (민3.933) 팔자", {COCO}), ("27.3.9 산금 조건부 팔자", {COCO}),
+                     ("27.2.17 하나은행조건부(상/후) (AA0) 팔자", {COCO}), ("28.1.1 신한은행24-02-이-영구10갑(신종) 팔자", {COCO}),
+                     ("28.1.1 농업금융채권(은행)2021-04이-B(신종) 팔자", {COCO}), ("28.1.1 국민은행43-08(후) 팔자", {COCO}),
+                     ("28.1.1 하나금융지주조건부자본증권(상)1(후) 팔자", {COCO}), ("28.1.1 iM금융지주11(신종-영구-5콜) 팔자", {COCO}),
+                     ("28.1.1 중소기업은행(신)2112이5A-24 팔자", {T}), ("31.5.30(금) 신한투자증권3(후) 팔자", set()),
+                     ("27.6.27 에스케이온신종 팔자", set()), ("28.1.1 메리츠금융지주신종자본증권10 팔자", set()),
+                     ("28.1.1 한국투자금융지주신종자본증권38 팔자", set()), ("28.1.1 지역난방공사신종자본증권2 팔자", {P}),
                      ("27.4.9 산금 팔고 28.1.2 하나은행 사자 교체", {T, B})]:
         if corp_sectors(txt) != exp:
             bad += 1
             print("FAIL corp_sectors", txt, corp_sectors(txt), exp)
     for rtxt, txt, exp in [("공사채", "28.1.15 한전1100 팔자", True), ("공사채 RW 제로", "28.1.15 한전1100 팔자", False),
                            ("공사채 RW 제로", "28.1.15 캠코 팔자", True), ("28년 RW 제로", "29.1.15 캠코 팔자", False),
-                           ("특은채, 카드", "28.1.15 가나카드 팔자", True), ("특은채, 카드", "28.1.15 하나은행 팔자", False)]:
+                           ("특은채, 카드", "28.1.15 가나카드 팔자", True), ("특은채, 카드", "28.1.15 하나은행 팔자", False),
+                           ("특은채", "27.3.9 산금조건부 팔자", False), ("조건부자본증권", "27.3.9 산금조건부 팔자", True),
+                           ("산금 조건부", "27.3.9 산금 팔자", False), ("산금 조건부", "27.3.9 산금조건부 팔자", True),
+                           ("산금 조건부", "27.2.17 하나은행조건부 팔자", False),
+                           ("은행채 조건부", "27.2.17 하나은행조건부 팔자", True),
+                           ("은행채 조건부", "27.3.9 산금조건부 팔자", False)]:
         if rule_matches(parse_rule(rtxt), classify(txt)[0], False) != exp:
             bad += 1
             print("FAIL sector rule", rtxt, txt)
