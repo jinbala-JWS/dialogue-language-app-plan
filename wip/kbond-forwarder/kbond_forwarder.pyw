@@ -155,7 +155,7 @@ def get_text(hwnd):
     n = get_text_length(hwnd)
     if n <= 0:
         return ""
-    buf = ctypes.create_unicode_buffer(n + 2)
+    buf = ctypes.create_unicode_buffer(n + 1)  # n글자까지만. n + 2였을 때, 길이를 잰 직후 새 글이 붙으면 그 글의 첫 글자가 딸려 왔음(2026-12-17)
     user32.SendMessageW(hwnd, _WM_GETTEXT, len(buf), ctypes.cast(buf, ctypes.c_void_p))
     return buf.value
 
@@ -463,6 +463,7 @@ SYSTEM_LINE_RE = re.compile(r"님이 (입장|퇴장)")
 # 메시지 맨 끝 괄호 묶음 하나(안에 괄호가 한 번 더 있어도 됨: "[A증권 솔루션 (02-000-0000)]")
 TAIL_GROUP_RE = re.compile(r"\s*(?:[\[(](?:[^\[\]()]|[\[(][^\[\]()]*[\])])*[\])]|<[^<>]*>)\s*$")
 SIG_PHONE_RE = re.compile(r"(?:(?<![\d.])|(?<=[A-Za-z]\.))\d{3,4}\s?[-.)~ ]\s?\d{3,4}(?![\d.%억])|[☎☏]")
+SIG_LEFT_RE = re.compile(r"(?<![\d.])\d{3,4}\s?[-.)~]\s?\d{4}(?!\d)|[☎☏]")  # 보내기 직전 확인용: 전화번호가 남아 있으면 안 보냄
 SIG_FIRM_RE = re.compile(r"증권|FICC|채권|솔루션|본부|팀\s*[\])>]?$|bgc|KIDB|IBKS", re.I)
 
 
@@ -963,6 +964,14 @@ def is_old_message(hms, now=None):
     now = now or datetime.datetime.now()
     age = (now.hour * 3600 + now.minute * 60 + now.second - h * 3600 - m * 60 - s) % 86400
     return OLD_MSG_SEC < age < 86400 - 3600
+
+
+def complete_lines(text, st):
+    """줄이 끝난 데까지만. 케이본드는 글마다 줄바꿈으로 끝내므로, 남는 조각은 쓰는 중인 글로 보고 다음에 읽음.
+    두 번 연속 같은 조각이면(줄바꿈 없이 끝나는 창) 그대로 받아들임."""
+    cut = text.rfind("\n") + 1
+    tail, st["tail"] = st.get("tail"), text[cut:]
+    return text if not text[cut:] or text[cut:] == tail else text[:cut]
 
 
 def new_suffix(old, new, log, plen=None):
@@ -1760,7 +1769,7 @@ class Engine:
                     if not h:
                         raise RuntimeError("'%s' 창이 열려 있지 않음" % room)
                     st["hwnd"] = find_history_control(h)
-                    st["prev"] = get_text(st["hwnd"])
+                    st["prev"] = complete_lines(get_text(st["hwnd"]), st)
                     st["plen"] = len(st["prev"])
                     st["last_err"] = None
                     self.log("감시 시작: %s (%s, 기존 이력 %d자는 무시)" % (room, src["take"], st["plen"]))
@@ -1773,7 +1782,7 @@ class Engine:
             n = get_text_length(st["hwnd"])
             if n == st["plen"]:
                 continue
-            cur = get_text(st["hwnd"])
+            cur = complete_lines(get_text(st["hwnd"]), st)
             suffix = new_suffix(st["prev"], cur, self.log, st["plen"])
             st["prev"], st["plen"] = cur[-MAX_KEEP_CHARS:], len(cur)
             if suffix:
@@ -1910,6 +1919,9 @@ class Engine:
     def send(self, name, text):
         if name in self.s.source_rooms:  # 감시하는 방에는 절대 안 보냄
             self.hold(name, text, "감시 대상 방에는 보내지 않음")
+            return
+        if SIG_LEFT_RE.search(text):
+            self.hold(name, text, "전화번호가 남아 있어 보내지 않음(서명을 못 지운 글)")
             return
         if name in self.paused or not self._rate_ok(name):
             self.hold(name, text, "1분 전송 한도 초과로 멈춘 상태")
@@ -2950,6 +2962,52 @@ def run_selftest():
             or n_direct != [0.0] * 3 or len(sent6) != 6 or not any("늦은 것" in x for x in log6) or e6.outbox["1:N 대화"]:
         bad += 1
         print("FAIL 1:N 간격", sent6, log6, e6.outbox)
+
+    # 2026-12-17: 이력을 읽는 순간 새 글이 붙으면 다음 사람 이름 첫 글자("최")가 앞 글에 붙어서 서명이 안 지워진 채 나갔음
+    g, kept = globals(), {k: globals()[k] for k in ("user32", "find_chat_window", "find_history_control", "get_text_length", "_win32gui")}
+    L1, L2 = "김가나 (%s) : 26-5 56+ (가나 매크로 2090-0000)\r\n" % nowt, "최다라 (%s) : 26-5 57- [다라 2090-0001]\r\n" % nowt
+
+    class FakeEdit:  # 길이를 잰 직후(끼어들기) 새 글이 붙는 창
+        text, late = "옛날 글\r\n", ""
+
+        def SendMessageW(self, h, msg, size, ptr):
+            if msg == _WM_GETTEXTLENGTH:
+                n, self.text, self.late = len(self.text), self.text + self.late, ""
+                return n
+            ctypes.memmove(ptr, ctypes.create_unicode_buffer(self.text[:size - 1]), size * 2 if len(self.text) >= size else (len(self.text) + 1) * 2)
+            return 0
+
+    fake, st9, log9 = FakeEdit(), Settings(path=os.devnull), []
+    st9.data.update(sources=[{"room": "방", "take": "전체"}], recipients=[dict({"enabled": True, "corp_all": False, "corp_unrated": False, "corp_rules": [], "corp_rows": {}}, name="가", bonds=["26-5"])])
+    e9 = Engine(st9, lambda x: log9.append(x.split(" : ", 1)[-1]), can_send=False)
+    try:
+        g.update(user32=fake, find_chat_window=lambda t: 1, find_history_control=lambda h: 1, _win32gui=lambda: type("W", (), {"IsWindow": staticmethod(lambda h: True)}))
+        if get_text(1) != fake.text:
+            bad += 1
+            print("FAIL get_text")
+        e9.poll()
+        del log9[:]
+        fake.text += L1
+        n0 = len(fake.text)
+        fake.late = L2
+        if get_text(1) != fake.text[:n0]:
+            bad += 1
+            print("FAIL get_text 딸려 온 글자")
+        fake.text = fake.text[:n0] + "최"  # 쓰는 중인 글이 보여도
+        e9.poll()
+        fake.text = fake.text[:n0] + L2
+        e9.poll()
+    finally:
+        g.update(kept)
+    if log9 != ["26-5 56+", "26-5 57-"] or complete_lines("가\r\n나", {"tail": "나"}) != "가\r\n나":
+        bad += 1
+        print("FAIL 쓰는 중인 글", log9)
+    held = []
+    e9.hold = lambda n, t, why: held.append(why)
+    e9.send("가", "27.12.12 (일) 가나허브 (민4.003) 팔자 (가나 매크로 2090-0000) 최")
+    if len(held) != 1 or "전화번호" not in held[0] or SIG_LEFT_RE.search("28.6.27(화) 자산관리공사제69회5006-27(녹) 민 3.886% (끝.93, AAA) 팔자 언더3 100억"):
+        bad += 1
+        print("FAIL 전화번호 남은 글", held)
 
     # 중복 간격: 회사채 30초, 국고채 60초. 방이 달라도, 쓴 모양이 달라도 보내는 문구가 같으면 같은 것
     st7, log7, keep_time, clk = Settings(path=os.devnull), [], time.time, [1000.0]
